@@ -1,0 +1,11 @@
+services:
+  api:
+    environment:
+      DATABASE_URL: postgresql+asyncpg://solai:solai@postgres:5432/solai
+      REDIS_URL: redis://redis:6379/0
+      SMTP_HOST: mailhog
+      SMTP_PORT: 1025
+      EMAIL_PROVIDER: smtp
+      DEBUG: "true"
+    volumes:
+      - ../app:/app/app
