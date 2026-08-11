@@ -79,6 +79,19 @@ class Settings(BaseSettings):
     payment_webhook_secret: str = "fake-webhook-secret"
     payment_provider_mode: str = "fake"
 
+    # OTP/SMS delivery — Africa's Talking primary (direct local operator
+    # interconnects across RW/UG/KE/TZ), Twilio secondary (also handles
+    # voice without a hosted callback). OtpService's Redis-backed
+    # rate-limit/lockout logic is unaffected by this — only the delivery
+    # provider changes.
+    otp_provider_mode: str = "fake"
+    africas_talking_username: str = ""
+    africas_talking_api_key: str = ""
+    africas_talking_sender_id: str = ""
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_from_number: str = ""
+
     buyer_rate_limit_per_minute: int = 60
     sentry_dsn: str = ""
     sentry_traces_sample_rate: float = 0.1

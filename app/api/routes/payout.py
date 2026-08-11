@@ -1,9 +1,13 @@
 from fastapi import APIRouter, Request, Response
+from pydantic import TypeAdapter
 
 from app.api.deps import AppSettings, DbSession, DraftToken
 from app.core.errors import UnauthorizedError
 from app.core.security import hash_token
 from app.models.draft import DraftRow
+from app.otp.fallback import FallbackOtpProvider
+from app.otp.providers.africas_talking import AfricasTalkingOtpProvider
+from app.otp.providers.twilio import TwilioOtpProvider
 from app.otp.service import OtpService
 from app.payments.fake import FakePaymentProvider
 from app.schemas.payout import (
@@ -19,7 +23,6 @@ from app.schemas.payout import (
     VerifyOtpResult,
 )
 from app.services.payout import PayoutService
-from pydantic import TypeAdapter
 
 router = APIRouter(prefix="/v1/payout", tags=["payout"])
 
@@ -31,7 +34,15 @@ _verify_adapter: TypeAdapter[VerifyOtpResult] = TypeAdapter(VerifyOtpResult)
 def _otp_service(request: Request, settings: AppSettings) -> OtpService:
     redis = request.app.state.redis
     use_dev = settings.app_env != "production"
-    return OtpService(redis, use_dev_code=use_dev)
+    provider = None
+    if settings.otp_provider_mode == "live":
+        provider = FallbackOtpProvider(
+            [
+                ("africas-talking", AfricasTalkingOtpProvider(settings)),
+                ("twilio", TwilioOtpProvider(settings)),
+            ]
+        )
+    return OtpService(redis, provider, use_dev_code=use_dev)
 
 
 def _payout_service(session: DbSession, request: Request, settings: AppSettings) -> PayoutService:
