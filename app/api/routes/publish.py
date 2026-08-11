@@ -1,9 +1,14 @@
+import asyncio
+from collections.abc import Awaitable, Callable
+
+from arq import ArqRedis
 from fastapi import APIRouter
 from pydantic import BaseModel, TypeAdapter
 
-from app.api.deps import DbSession, DraftToken
+from app.api.deps import AppSettings, ArqPool, DbSession, DraftToken
 from app.core.errors import UnauthorizedError
 from app.core.security import hash_token
+from app.core.settings import Settings
 from app.models.draft import DraftRow
 from app.schemas.publish import (
     PublishStatus,
@@ -11,6 +16,7 @@ from app.schemas.publish import (
     SlugCheckResult,
 )
 from app.services.publish import PublishService
+from app.workers.jobs import run_publish_job
 
 router = APIRouter(prefix="/v1/publish", tags=["publish"])
 
@@ -30,14 +36,30 @@ async def _require_draft_access(session: DbSession, draft_id: str, token: str) -
     return row
 
 
+def _make_dispatch(
+    settings: Settings, arq_pool: ArqRedis | None
+) -> Callable[[str], Awaitable[None]]:
+    async def dispatch(job_id: str) -> None:
+        if settings.generation_inline or arq_pool is None:
+            asyncio.create_task(run_publish_job(job_id))
+        else:
+            await arq_pool.enqueue_job("arq_run_publish_job", job_id)
+
+    return dispatch
+
+
 @router.post("/{draft_id}/start")
 async def start_publish(
     draft_id: str,
     session: DbSession,
     token: DraftToken,
+    settings: AppSettings,
+    arq_pool: ArqPool,
 ) -> PublishStatus:
     await _require_draft_access(session, draft_id, token)
-    status = await PublishService(session).start_publish(draft_id)
+    status = await PublishService(session).start_publish(
+        draft_id, _make_dispatch(settings, arq_pool)
+    )
     return _status_adapter.validate_python(status.model_dump(mode="json"))
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from sqlalchemy import select
@@ -68,7 +69,16 @@ class PublishService:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def start_publish(self, draft_id: str) -> PublishStatus:
+    async def start_publish(
+        self,
+        draft_id: str,
+        dispatch: Callable[[str], Awaitable[None]] | None = None,
+    ) -> PublishStatus:
+        """dispatch decides HOW the job runs (inline asyncio task vs. Arq
+        enqueue) — the route supplies it so this service stays agnostic of
+        execution strategy. Defaults to the inline behavior for callers
+        (e.g. app/services/share.py's publish-on-demand fallback) that don't
+        need Arq-aware dispatch."""
         existing_product = (
             await self._session.execute(
                 select(ProductRow).where(ProductRow.draft_id == draft_id)
@@ -109,7 +119,10 @@ class PublishService:
         job_id = job.id
         await self._session.commit()
 
-        asyncio.create_task(run_publish_job(job_id))
+        if dispatch is not None:
+            await dispatch(job_id)
+        else:
+            asyncio.create_task(run_publish_job(job_id))
         # Re-read for immediate status
         refreshed = await self._session.get(PublishJobRow, job_id)
         assert refreshed is not None

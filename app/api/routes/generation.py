@@ -7,13 +7,14 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
+from arq import ArqRedis
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.registry import get_providers
-from app.api.deps import AppSettings, DbSession, DraftToken
+from app.api.deps import AppSettings, ArqPool, DbSession, DraftToken
 from app.core.db import get_session_factory
 from app.core.errors import NotFoundError, UnauthorizedError, ValidationAppError
 from app.core.security import hash_token, new_id
@@ -27,11 +28,8 @@ from app.schemas.generation import (
     RewriteDescriptionResult,
 )
 from app.services.generation import GenerationOrchestrator, subject_key_for_token
-from app.services.generation_events import (
-    generation_channel,
-    publish_generation_event,
-    publish_generation_result,
-)
+from app.services.generation_events import generation_channel
+from app.workers.jobs import run_generation_analyse_job, run_generation_scenes_job
 
 router = APIRouter(prefix="/v1/generation", tags=["generation"])
 
@@ -45,45 +43,28 @@ async def _require_draft(session: AsyncSession, draft_id: str, token: str) -> Dr
     return row
 
 
-async def _run_analyse_job(job_id: str, subject_key: str, settings: Settings) -> None:
-    """Execute analyse job (inline worker path). Arq worker calls the same orchestrator."""
-    redis = Redis.from_url(settings.redis_url, decode_responses=True)
-    factory = get_session_factory()
-    try:
-        async with factory() as session:
-            job = await session.get(GenerationJobRow, job_id)
-            if job is None:
-                return
-            job.status = "running"
-            await session.commit()
+async def _dispatch_analyse(
+    settings: Settings, pool: ArqRedis | None, job_id: str, subject: str
+) -> None:
+    if settings.generation_inline or pool is None:
+        asyncio.create_task(run_generation_analyse_job(job_id, subject))
+    else:
+        await pool.enqueue_job("arq_run_generation_analyse_job", job_id, subject)
 
-            async def sink(event: Any) -> None:
-                await publish_generation_event(redis, job_id, event)
 
-            orch = GenerationOrchestrator(
-                session, get_providers(), settings, publish=sink
-            )
-            input_data = AnalyseAndBuildInput.model_validate(job.input_payload)
-            result = await orch.analyse_and_build(
-                job=job, input_data=input_data, subject_key=subject_key
-            )
-            await session.commit()
-            await publish_generation_result(redis, job_id, result.model_dump(mode="json"))
-    except Exception as exc:  # noqa: BLE001
-        async with factory() as session:
-            job = await session.get(GenerationJobRow, job_id)
-            if job is not None:
-                job.status = "failed"
-                job.error_message = str(exc)
-                job.result_payload = {
-                    "outcome": "error",
-                    "message": str(exc),
-                    "chargedAllowance": bool(job.charged_allowance),
-                }
-                await session.commit()
-                await publish_generation_result(redis, job_id, job.result_payload)
-    finally:
-        await redis.aclose()
+async def _dispatch_scenes(
+    settings: Settings,
+    pool: ArqRedis | None,
+    job_id: str,
+    subject: str,
+    body: RegenerateScenesInput,
+) -> None:
+    if settings.generation_inline or pool is None:
+        asyncio.create_task(run_generation_scenes_job(job_id, subject, body))
+    else:
+        await pool.enqueue_job(
+            "arq_run_generation_scenes_job", job_id, subject, body.model_dump(mode="json")
+        )
 
 
 @router.post("/analyse")
@@ -93,6 +74,7 @@ async def analyse_and_build(
     session: DbSession,
     token: DraftToken,
     settings: AppSettings,
+    arq_pool: ArqPool,
 ) -> StreamingResponse:
     if not body.draftId:
         raise ValidationAppError("draftId is required", code="missing_draft_id")
@@ -113,9 +95,10 @@ async def analyse_and_build(
     subject = subject_key_for_token(token)
     await session.commit()
 
-    # Inline execution for local/dev (Arq worker takes over when GENERATION_INLINE=false).
-    if settings.generation_inline:
-        asyncio.create_task(_run_analyse_job(job_id, subject, settings))
+    # Inline (asyncio.create_task) for local/dev; Arq worker takes over when
+    # GENERATION_INLINE=false, so generation survives an API restart / the
+    # seller backgrounding the tab.
+    await _dispatch_analyse(settings, arq_pool, job_id, subject)
 
     return StreamingResponse(
         _sse_stream(request, settings, job_id),
@@ -207,6 +190,7 @@ async def regenerate_scenes(
     session: DbSession,
     token: DraftToken,
     settings: AppSettings,
+    arq_pool: ArqPool,
 ) -> StreamingResponse:
     await _require_draft(session, body.draft.id, token)
     job = GenerationJobRow(
@@ -224,35 +208,7 @@ async def regenerate_scenes(
     subject = subject_key_for_token(token)
     await session.commit()
 
-    async def run() -> None:
-        redis = Redis.from_url(settings.redis_url, decode_responses=True)
-        factory = get_session_factory()
-        try:
-            async with factory() as sess:
-                j = await sess.get(GenerationJobRow, job_id)
-                if j is None:
-                    return
-                j.status = "running"
-
-                async def sink(event: Any) -> None:
-                    await publish_generation_event(redis, job_id, event)
-
-                orch = GenerationOrchestrator(
-                    sess, get_providers(), settings, publish=sink
-                )
-                result = await orch.regenerate_scenes(
-                    input_data=body, subject_key=subject, job_id=job_id
-                )
-                j.status = "succeeded"
-                j.charged_allowance = True
-                j.result_payload = result
-                await sess.commit()
-                await publish_generation_result(redis, job_id, result)
-        finally:
-            await redis.aclose()
-
-    if settings.generation_inline:
-        asyncio.create_task(run())
+    await _dispatch_scenes(settings, arq_pool, job_id, subject, body)
 
     return StreamingResponse(
         _sse_stream(request, settings, job_id),

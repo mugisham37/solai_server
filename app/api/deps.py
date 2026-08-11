@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from typing import Annotated
 
+from arq import ArqRedis
 from fastapi import Cookie, Depends, Header, Request
 from redis.asyncio import Redis
 from sqlalchemy import select, text
@@ -34,6 +35,11 @@ def get_storage(settings: Annotated[Settings, Depends(get_settings)]) -> S3Stora
 
 def get_redis(request: Request) -> Redis:
     return request.app.state.redis
+
+
+def get_arq_pool(request: Request) -> ArqRedis | None:
+    """None when generation_inline is True — no pool is created in that mode."""
+    return getattr(request.app.state, "arq_pool", None)
 
 
 def get_draft_service(
@@ -105,3 +111,4 @@ DraftToken = Annotated[str, Depends(get_draft_session_token)]
 ShopId = Annotated[str, Depends(get_shop_id)]
 AppSettings = Annotated[Settings, Depends(get_settings)]
 RedisDep = Annotated[Redis, Depends(get_redis)]
+ArqPool = Annotated[ArqRedis | None, Depends(get_arq_pool)]

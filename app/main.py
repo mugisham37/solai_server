@@ -1,6 +1,6 @@
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-import time
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,6 +25,7 @@ from app.core.settings import get_settings
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.request_id import RequestIdMiddleware
 from app.storage.s3 import S3StorageClient
+from app.workers.client import create_arq_pool
 
 logger = get_logger(__name__)
 
@@ -41,6 +42,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.redis = redis
     app.state.settings = settings
 
+    arq_pool = None
+    if not settings.generation_inline:
+        arq_pool = await create_arq_pool(settings)
+    app.state.arq_pool = arq_pool
+
     storage = S3StorageClient(settings)
     try:
         storage.ensure_bucket()
@@ -52,6 +58,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        if arq_pool is not None:
+            await arq_pool.aclose()
         await redis.aclose()
         await dispose_db()
         logger.info("app_stopped")
