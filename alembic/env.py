@@ -1,28 +1,43 @@
-from __future__ import annotations
+"""Alembic environment for async SQLAlchemy migrations."""
 
 import asyncio
 from logging.config import fileConfig
 
+from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from alembic import context
-from app.core.config import get_settings
-from app.db.base import Base
-from app.models import (  # noqa: F401
-    AuditLog,
-    EmailVerificationCode,
-    OutboxMessage,
-    PasswordResetToken,
-    RecoveryCode,
-    RefreshToken,
-    TwoFactorMethod,
-    User,
-    WebAuthnCredential,
-    Workspace,
-    WorkspaceMembership,
+from app.core.settings import get_settings
+from app.models.draft import Base
+from app.models import (  # noqa: F401 — register metadata
+    CategoryPriceBaselineRow,
+    DraftRow,
+    GenerationAllowanceEventRow,
+    GenerationJobRow,
 )
+from app.models.shop import (  # noqa: F401
+    IdempotencyKeyRow,
+    PhoneVerificationRow,
+    ShopRow,
+    ShopSessionRow,
+)
+from app.models.publish import (  # noqa: F401
+    ProductRow,
+    PublishJobRow,
+    ShareChecklistRow,
+    SlugHistoryRow,
+)
+from app.models.order import (  # noqa: F401
+    BoostCampaignRow,
+    LedgerEntryRow,
+    NotificationRow,
+    OrderEventRow,
+    OrderRow,
+    PayoutRow,
+    ProductViewRow,
+)
+from app.models.buyer import ListingReportRow, RestockNotifyRow  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

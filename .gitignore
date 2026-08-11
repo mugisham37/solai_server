@@ -1,26 +1,42 @@
-# Python bytecode / caches
+# Python
 __pycache__/
 *.py[cod]
-
-# Virtual environments
+*$py.class
+*.so
+.Python
 .venv/
-
-# Tooling caches
+venv/
+env/
+dist/
+build/
+*.egg-info/
+.eggs/
 .mypy_cache/
 .ruff_cache/
 .pytest_cache/
 .coverage
 htmlcov/
+.tox/
+.nox/
 
-# Packaging
-*.egg-info/
-dist/
-build/
-
-# Environment / secrets — never commit real or dev key material
+# Env / secrets
 .env
+.env.*
+!.env.example
+!.env.test.example
+*.pem
+*.key
 
-# Editors / OS
-.vscode/
+# IDE / OS
 .idea/
+.vscode/
+*.swp
 .DS_Store
+
+# Local data
+.tmp/
+data/
+*.sqlite3
+
+# Docker volumes
+docker/data/
