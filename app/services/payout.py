@@ -12,7 +12,7 @@ from app.core.security import hash_token, mint_session_token, new_id
 from app.models.draft import DraftRow
 from app.models.shop import IdempotencyKeyRow, PhoneVerificationRow, ShopRow, ShopSessionRow
 from app.otp.service import OtpService
-from app.payments.fake import FakePaymentProvider
+from app.payments.fake import FakePaymentProvider, PaymentProvider
 from app.schemas.draft import Draft
 from app.schemas.payout import (
     PAYOUT_TERMS_VERSION,
@@ -43,7 +43,7 @@ class PayoutService:
         self,
         session: AsyncSession,
         otp: OtpService,
-        payments: FakePaymentProvider | None = None,
+        payments: PaymentProvider | None = None,
     ) -> None:
         self._session = session
         self._otp = otp

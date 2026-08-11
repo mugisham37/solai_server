@@ -9,7 +9,7 @@ from app.otp.fallback import FallbackOtpProvider
 from app.otp.providers.africas_talking import AfricasTalkingOtpProvider
 from app.otp.providers.twilio import TwilioOtpProvider
 from app.otp.service import OtpService
-from app.payments.fake import FakePaymentProvider
+from app.payments.provider import get_payment_provider
 from app.schemas.payout import (
     AccountOk,
     AccountResult,
@@ -46,7 +46,7 @@ def _otp_service(request: Request, settings: AppSettings) -> OtpService:
 
 
 def _payout_service(session: DbSession, request: Request, settings: AppSettings) -> PayoutService:
-    return PayoutService(session, _otp_service(request, settings), FakePaymentProvider())
+    return PayoutService(session, _otp_service(request, settings), get_payment_provider())
 
 
 @router.get("/phone/{phone_e164}", response_model=CheckPhoneResponse)

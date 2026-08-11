@@ -16,7 +16,7 @@ from app.models.buyer import ListingReportRow, RestockNotifyRow
 from app.models.order import OrderEventRow, OrderRow, PayoutRow
 from app.models.publish import ProductRow, SlugHistoryRow
 from app.models.shop import ShopRow
-from app.payments.fake import FakePaymentProvider
+from app.payments.fake import FakePaymentProvider, PaymentProvider
 from app.schemas.buyer import (
     CHECKOUT_SESSION_TTL_MS,
     DEFAULT_DELIVERY_AREAS,
@@ -140,7 +140,7 @@ class BuyerService:
         self,
         session: AsyncSession,
         redis: Redis,
-        payments: FakePaymentProvider | None = None,
+        payments: PaymentProvider | None = None,
         *,
         fee_rate: float = 0.03,
         disbursement_minor: int = 100,

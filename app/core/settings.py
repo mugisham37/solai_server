@@ -79,6 +79,19 @@ class Settings(BaseSettings):
     payment_webhook_secret: str = "fake-webhook-secret"
     payment_provider_mode: str = "fake"
 
+    # pawaPay — mobile-money specialist, primary for MTN/Airtel across
+    # RW/UG/KE/TZ under one account (build prompt §7). Separate sandbox vs
+    # production tokens/base URLs — never share credentials across envs.
+    pawapay_api_token: str = ""
+    pawapay_base_url: str = "https://api.sandbox.pawapay.io"
+
+    # Flutterwave — fills pawaPay's gap (bank transfer, card, a second
+    # Airtel route). Used here for bank-destination name enquiry
+    # (/v3/accounts/resolve) and webhook verification (verif-hash header).
+    flutterwave_secret_key: str = ""
+    flutterwave_base_url: str = "https://api.flutterwave.com/v3"
+    flutterwave_webhook_secret_hash: str = ""
+
     # OTP/SMS delivery — Africa's Talking primary (direct local operator
     # interconnects across RW/UG/KE/TZ), Twilio secondary (also handles
     # voice without a hosted callback). OtpService's Redis-backed
