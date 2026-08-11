@@ -11,18 +11,9 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 
-os.environ.setdefault("APP_SECRET_KEY", "test-secret-key-16-chars")
-os.environ.setdefault("APP_ENV", "test")
-os.environ.setdefault(
-    "DATABASE_URL",
-    "postgresql+asyncpg://solai:solai@localhost:5433/solai",
-)
+# Common env defaults come from tests/conftest.py, imported before this
+# module. Only this file's own REDIS_URL is set here.
 os.environ.setdefault("REDIS_URL", "redis://localhost:6380/3")
-os.environ.setdefault("S3_ENDPOINT_URL", "http://localhost:9000")
-os.environ.setdefault("S3_ACCESS_KEY_ID", "solai")
-os.environ.setdefault("S3_SECRET_ACCESS_KEY", "solai_secret")
-os.environ.setdefault("S3_BUCKET", "solai-drafts")
-os.environ.setdefault("S3_PUBLIC_BASE_URL", "http://localhost:9000/solai-drafts")
 
 from app.core.db import dispose_db, init_db
 from app.core.settings import get_settings
