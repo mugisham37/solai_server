@@ -36,6 +36,43 @@ class Settings(BaseSettings):
     generation_allowance_per_day: int = 5
     generation_inline: bool = True
     ai_provider_mode: str = "fake"
+    ai_provider_timeout_seconds: float = 45.0
+    ai_provider_max_retries: int = 1
+
+    # Gemini — vision extraction (primary) + scene image generation (primary).
+    # Model IDs move fast; re-verify current GA names before deploy (see Gemini
+    # release notes) rather than trusting these defaults blindly.
+    gemini_api_key: str = ""
+    gemini_base_url: str = "https://generativelanguage.googleapis.com"
+    gemini_vision_model: str = "gemini-3.5-flash"
+    gemini_image_model: str = "gemini-3.1-flash-image-preview"
+
+    # OpenAI — vision extraction fallback + general moderation (omni-moderation).
+    openai_api_key: str = ""
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_vision_model: str = "gpt-5.5"
+    openai_moderation_model: str = "omni-moderation-latest"
+
+    # Anthropic — English copywriting (primary) + price-explanation phrasing.
+    anthropic_api_key: str = ""
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    anthropic_model: str = "claude-sonnet-5"
+
+    # Flux Kontext (Black Forest Labs) — scene generation fallback, different
+    # vendor from Gemini deliberately, for infra diversity on the core loop.
+    flux_api_key: str = ""
+    flux_base_url: str = "https://api.bfl.ai/v1"
+    flux_model: str = "flux-kontext-pro"
+
+    # Kinyarwanda MT — never a general chat LLM. Digital Umuganda is
+    # distributed as open-weight Hugging Face models, not a hosted API;
+    # digital_umuganda_endpoint must point at a self-hosted or HF Inference
+    # Endpoint deployment. Left blank by default — the translator chain
+    # falls through to Google Translate when it isn't configured.
+    digital_umuganda_endpoint: str = ""
+    digital_umuganda_api_key: str = ""
+    google_translate_api_key: str = ""
+    google_translate_base_url: str = "https://translation.googleapis.com/language/translate/v2"
 
     checkout_session_ttl_ms: int = 30 * 60 * 1000
     momo_timeout_seconds: int = 119

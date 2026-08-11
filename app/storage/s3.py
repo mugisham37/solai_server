@@ -66,10 +66,24 @@ class S3StorageClient:
         base = self._settings.s3_public_base_url.rstrip("/")
         return f"{base}/{quote(key, safe='/')}"
 
+    def upload_bytes(self, *, key: str, data: bytes, content_type: str) -> str:
+        """Server-side write (e.g. an AI-generated image) — returns the public URL."""
+        self._client.put_object(
+            Bucket=self._bucket,
+            Key=key,
+            Body=data,
+            ContentType=content_type,
+        )
+        return self.public_url(key)
+
 
 def draft_object_key(draft_id: str, file_name: str) -> str:
     suffix = Path(file_name).suffix.lower() or ".bin"
     return f"drafts/{draft_id}/{uuid4().hex}{suffix}"
+
+
+def generated_scene_object_key(scene_style: str, *, suffix: str = ".png") -> str:
+    return f"generated/{scene_style}/{uuid4().hex}{suffix}"
 
 
 def guess_content_type(file_name: str, explicit: str | None = None) -> str:
