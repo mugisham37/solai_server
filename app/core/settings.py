@@ -46,6 +46,7 @@ class Settings(BaseSettings):
     gemini_base_url: str = "https://generativelanguage.googleapis.com"
     gemini_vision_model: str = "gemini-3.5-flash"
     gemini_image_model: str = "gemini-3.1-flash-image-preview"
+    gemini_embedding_model: str = "gemini-embedding-001"
 
     # OpenAI — vision extraction fallback + general moderation (omni-moderation).
     openai_api_key: str = ""

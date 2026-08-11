@@ -1,11 +1,15 @@
 from datetime import datetime
 from typing import Any
 
+from pgvector.sqlalchemy import Vector
 from sqlalchemy import Boolean, DateTime, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.draft import Base
+
+# Gemini text-embedding-004 / gemini-embedding-001 default output size.
+EMBEDDING_DIM = 768
 
 
 class ProductRow(Base):
@@ -17,6 +21,13 @@ class ProductRow(Base):
     status: Mapped[str] = mapped_column(String(16), nullable=False, default="live")
     # live | oos | draft
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False, default="General goods")
+    condition: Mapped[str] = mapped_column(String(16), nullable=False, default="new")
+    # Nearest-K price-comparable retrieval (pgvector). Nullable: populated
+    # best-effort at publish time — a missing embedding just means this
+    # product doesn't contribute to future price suggestions, never a
+    # blocker to publishing.
+    embedding: Mapped[list[float] | None] = mapped_column(Vector(EMBEDDING_DIM), nullable=True)
     momo_enabled: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
     buyer_protection_enabled: Mapped[bool] = mapped_column(Boolean(), nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(

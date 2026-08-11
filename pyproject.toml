@@ -12,6 +12,7 @@ dependencies = [
     "fastapi>=0.115.0",
     "gunicorn>=23.0.0",
     "httpx>=0.28.0",
+    "pgvector>=0.3.6",
     "prometheus-client>=0.21.0",
     "pydantic-settings>=2.6.0",
     "pydantic>=2.10.0",

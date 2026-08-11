@@ -9,9 +9,11 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.providers.embeddings import GeminiEmbedder
 from app.core.db import get_session_factory
 from app.core.errors import NotFoundError, ValidationAppError
 from app.core.security import new_id
+from app.core.settings import get_settings
 from app.models.draft import DraftRow
 from app.models.publish import ProductRow, PublishJobRow, SlugHistoryRow
 from app.models.shop import ShopRow
@@ -374,12 +376,22 @@ async def run_publish_job(job_id: str) -> None:
                 return
 
             draft = Draft.model_validate(draft_row.payload)
+            embed_text = " ".join(
+                filter(
+                    None,
+                    [draft.title.get("en"), draft.description.get("en"), draft.category],
+                )
+            )
+            embedding = await GeminiEmbedder(get_settings()).embed(embed_text)
             product = ProductRow(
                 id=new_id(),
                 shop_id=shop.id,
                 draft_id=draft.id,
                 status="live" if draft.stock > 0 else "oos",
                 payload=draft.model_dump(mode="json"),
+                category=draft.category,
+                condition=draft.condition,
+                embedding=embedding,
                 momo_enabled=True,
                 buyer_protection_enabled=True,
             )

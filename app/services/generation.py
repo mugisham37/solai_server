@@ -10,12 +10,14 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.providers.embeddings import GeminiEmbedder
 from app.ai.registry import AIProviders
 from app.core.errors import NotFoundError, ValidationAppError
 from app.core.security import hash_token, new_id
 from app.core.settings import Settings
 from app.models.draft import DraftRow
 from app.models.generation import CategoryPriceBaselineRow, GenerationJobRow
+from app.models.publish import ProductRow
 from app.schemas.draft import (
     Draft,
     DraftGeneratedImage,
@@ -60,6 +62,7 @@ class GenerationOrchestrator:
         self._settings = settings
         self._publish = publish
         self._allowance = AllowanceService(session, settings)
+        self._embedder = GeminiEmbedder(settings)
 
     async def analyse_and_build(
         self,
@@ -138,7 +141,9 @@ class GenerationOrchestrator:
             await self._emit_progress(65)
 
             await self._emit_stage(3)
-            price = await self._suggest_price(extraction.category)
+            price = await self._suggest_price(
+                extraction.category, f"{copy.title_en} {copy.description_en}"
+            )
             from app.ai.interfaces import PriceNumbers
 
             price_numbers = PriceNumbers(
@@ -264,7 +269,14 @@ class GenerationOrchestrator:
         await self._emit_progress(100)
         return {"images": images, "allowanceRemaining": remaining}
 
-    async def _suggest_price(self, category: str) -> PriceSuggestion:
+    async def _suggest_price(self, category: str, query_text: str) -> PriceSuggestion:
+        """Phase 0 baseline blended with Phase 1 real nearest-K comps (pgvector).
+
+        Numbers come from SQL / vector retrieval; the LLM (PriceExplainer,
+        called by the caller) only phrases already-computed numbers — never
+        invents a price. Confidence and the baseline/real-comp blend weight
+        shift toward real comps as comparisonCount grows (build prompt §6.4).
+        """
         stmt = select(CategoryPriceBaselineRow).where(
             CategoryPriceBaselineRow.category == category,
             CategoryPriceBaselineRow.condition == "new",
@@ -279,20 +291,37 @@ class GenerationOrchestrator:
             row = (await self._session.execute(stmt)).scalar_one_or_none()
 
         if row is None:
-            median = 8000
-            low, high = 4000, 14000
+            baseline_median, baseline_low, baseline_high = 8000, 4000, 14000
             explanation = "Baseline estimate — category table not seeded."
         else:
-            median = row.median_minor
-            low, high = row.range_low_minor, row.range_high_minor
+            baseline_median = row.median_minor
+            baseline_low, baseline_high = row.range_low_minor, row.range_high_minor
             explanation = row.explanation_template
+
+        comps = await self._nearest_comps(category, query_text)
+        comparison_count = len(comps)
+        if comparison_count > 0:
+            comps.sort()
+            real_median = comps[len(comps) // 2]
+            # Weight shifts toward real comps as comparisonCount grows;
+            # never fully trusts a handful of comps over the seeded baseline.
+            weight = min(1.0, comparison_count / 10)
+            median = int(round(real_median * weight + baseline_median * (1 - weight)))
+            low = min(comps[0], baseline_low)
+            high = max(comps[-1], baseline_high)
+            confidence = (
+                "high" if comparison_count >= 8 else "medium" if comparison_count >= 3 else "low"
+            )
+        else:
+            median, low, high = baseline_median, baseline_low, baseline_high
+            confidence = "low"
 
         fee = int(round(median * FEE_RATE_FREE))
         return PriceSuggestion(
             amountMinor=median,
             currency="RWF",
-            confidence="low",
-            comparisonCount=0,
+            confidence=confidence,  # type: ignore[arg-type]
+            comparisonCount=comparison_count,
             soldCount=0,
             medianMinor=median,
             closestMatchMinor=median,
@@ -302,6 +331,29 @@ class GenerationOrchestrator:
             feeMinor=fee,
             payoutMinor=median - fee,
         )
+
+    async def _nearest_comps(self, category: str, query_text: str) -> list[int]:
+        """Real listing prices nearest to query_text within the same category.
+
+        Best-effort: an unconfigured/failed embedder just yields no comps,
+        falling back to the Phase-0 baseline above — never blocks pricing.
+        """
+        query_embedding = await self._embedder.embed(query_text)
+        if query_embedding is None:
+            return []
+        stmt = (
+            select(ProductRow.payload)
+            .where(ProductRow.category == category, ProductRow.embedding.is_not(None))
+            .order_by(ProductRow.embedding.cosine_distance(query_embedding))
+            .limit(10)
+        )
+        rows = (await self._session.execute(stmt)).scalars().all()
+        comps: list[int] = []
+        for payload in rows:
+            amount = (payload or {}).get("price", {}).get("amountMinor")
+            if isinstance(amount, int) and amount > 0:
+                comps.append(amount)
+        return comps
 
     async def _assemble_draft(
         self,
