@@ -36,12 +36,29 @@ Health: http://localhost:8000/health
 | Milestone | Status |
 |-----------|--------|
 | M1 Skeleton + draft session | Done |
-| M2 AI generation pipeline | Done (fake providers; live adapters next) |
-| M3 Payout / account creation | Done (fake OTP + name enquiry) |
+| M2 AI generation pipeline | Done — live Gemini/Claude/GPT-5.x/Flux/Digital Umuganda adapters behind `AI_PROVIDER_MODE=live` (default `fake`, zero-cost) |
+| M3 Payout / account creation | Done — live Africa's Talking/Twilio OTP behind `OTP_PROVIDER_MODE=live`; live pawaPay/Flutterwave name-enquiry behind `PAYMENT_PROVIDER_MODE=live` |
 | M4 Publish + Share | Done |
 | M5 Dashboard / ledger | Done |
-| M6 Buyer purchase path | Done (fake MoMo; Redis checkout TTL 30m) |
-| M7 Hardening | Pending |
+| M6 Buyer purchase path | Done (MoMo collections/disbursements intentionally still fake — see Non-goals below; Redis checkout TTL 30m) |
+| M7 Hardening | Done — durable Arq jobs (generation/publish no longer inline-only), pgvector price retrieval, startup secrets validation for live-mode credentials, production Dockerfile (multi-stage/non-root/gunicorn/healthcheck), SSE concurrency smoke test |
+
+### Follow-up round (explicitly out of scope so far)
+
+- Buyer-side live payment collection/disbursement — checkout stays on the in-memory fake provider even with `PAYMENT_PROVIDER_MODE=live` (see `app/payments/routing.py`'s docstring for why this is a deliberate scope boundary, not an oversight).
+- Dashboard analytics/KPI polish beyond what's already implemented.
+- Admin/ops console (`(console)` route group in `solai_web`) — non-goal per the build prompt.
+- Returning-seller "Sign in" flow — unwired UI stub on the frontend, not exercised by the current flow.
+
+## Local development with live providers
+
+Set `AI_PROVIDER_MODE=live` / `OTP_PROVIDER_MODE=live` / `PAYMENT_PROVIDER_MODE=live` in `.env` (never commit real keys) along with the corresponding `GEMINI_API_KEY` / `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `FLUX_API_KEY` / `AFRICAS_TALKING_*` / `TWILIO_*` / `PAWAPAY_API_TOKEN` / `FLUTTERWAVE_SECRET_KEY` values — see `.env.example` for the full list. `validate_secrets()` refuses to boot in production if a mode is set to `live` without its required credentials.
+
+For durable background jobs instead of inline `asyncio.create_task`, set `GENERATION_INLINE=false` and run a worker process alongside the API:
+
+```bash
+uv run arq app.workers.settings.WorkerSettings
+```
 
 ## Contract source of truth
 
