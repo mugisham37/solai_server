@@ -29,6 +29,19 @@ async def get_db_session() -> AsyncIterator[AsyncSession]:
             raise
 
 
+# FastAPI's default dependency scope ("request") runs a yield-dependency's
+# teardown — here, the commit — *after* the response has already been sent
+# to the client. Over a kept-alive connection (the default for virtually
+# every real HTTP client, including the Next.js BFF's own fetch) a caller
+# can receive a 200 and fire its very next request before that commit lands,
+# and read stale (pre-write) state. scope="function" ends the dependency
+# before the response is sent instead. Every place that injects a DB
+# session must use this same annotation — mixing scopes for the same
+# underlying dependency gets each call site its own separate session/
+# transaction instead of one shared per-request session.
+_DbSessionDep = Annotated[AsyncSession, Depends(get_db_session, scope="function")]
+
+
 def get_storage(settings: Annotated[Settings, Depends(get_settings)]) -> S3StorageClient:
     return S3StorageClient(settings)
 
@@ -43,7 +56,7 @@ def get_arq_pool(request: Request) -> ArqRedis | None:
 
 
 def get_draft_service(
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    session: _DbSessionDep,
     storage: Annotated[S3StorageClient, Depends(get_storage)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> DraftService:
@@ -74,7 +87,7 @@ async def get_draft_session_token(
 
 async def get_shop_id(
     request: Request,
-    session: Annotated[AsyncSession, Depends(get_db_session)],
+    session: _DbSessionDep,
     solai_shop_session: Annotated[str | None, Cookie(alias="solai_shop_session")] = None,
     x_solai_shop_session: Annotated[str | None, Header(alias="X-Solai-Shop-Session")] = None,
 ) -> str:
@@ -105,7 +118,7 @@ async def get_shop_id(
     return row.shop_id
 
 
-DbSession = Annotated[AsyncSession, Depends(get_db_session)]
+DbSession = _DbSessionDep
 DraftSvc = Annotated[DraftService, Depends(get_draft_service)]
 DraftToken = Annotated[str, Depends(get_draft_session_token)]
 ShopId = Annotated[str, Depends(get_shop_id)]
