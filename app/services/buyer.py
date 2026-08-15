@@ -50,7 +50,7 @@ from app.schemas.buyer import (
     StartMomoOk,
     StartMomoPaymentResult,
 )
-from app.schemas.draft import Draft
+from app.schemas.draft import draft_from_payload, draft_to_payload
 from app.services.ledger import append_ledger
 
 CHECKOUT_KEY = "buyer:checkout:{id}"
@@ -202,7 +202,7 @@ class BuyerService:
         )
 
     def _draft_to_product(self, row: ProductRow, shop: ShopRow) -> BuyerProduct:
-        draft = Draft.model_validate(row.payload)
+        draft = draft_from_payload(row.payload)
         title = draft.title.get("en") or next(iter(draft.title.values()), "Listing")
         desc = draft.description.get("en") or next(iter(draft.description.values()), "")
         eyebrow = str(draft.category)
@@ -578,10 +578,10 @@ class BuyerService:
         row = await self._session.get(ProductRow, product_id)
         if row is None:
             return None
-        draft = Draft.model_validate(row.payload)
+        draft = draft_from_payload(row.payload)
         next_stock = max(0, draft.stock - qty)
         draft.stock = next_stock
-        row.payload = draft.model_dump(mode="json")
+        row.payload = draft_to_payload(draft, existing=row.payload)
         if next_stock == 0:
             row.status = "oos"
         return row
@@ -1005,9 +1005,9 @@ class BuyerService:
         # Restore stock
         product = await self._session.get(ProductRow, row.product_id)
         if product is not None:
-            draft = Draft.model_validate(product.payload)
+            draft = draft_from_payload(product.payload)
             draft.stock = draft.stock + row.qty
-            product.payload = draft.model_dump(mode="json")
+            product.payload = draft_to_payload(draft, existing=product.payload)
             if product.status == "oos" and draft.stock > 0:
                 product.status = "live"
 

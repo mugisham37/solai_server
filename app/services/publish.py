@@ -14,10 +14,11 @@ from app.core.db import get_session_factory
 from app.core.errors import NotFoundError, ValidationAppError
 from app.core.security import new_id
 from app.core.settings import get_settings
+from app.core.tasks import spawn_background_task
 from app.models.draft import DraftRow
 from app.models.publish import ProductRow, PublishJobRow, SlugHistoryRow
 from app.models.shop import ShopRow
-from app.schemas.draft import Draft
+from app.schemas.draft import Draft, draft_from_payload, draft_to_payload
 from app.schemas.publish import (
     PUBLISH_STAGES,
     SLUG_FREE_CHANGES,
@@ -52,6 +53,31 @@ def _rail_label(rail: str) -> str:
         "mpesa": "M-Pesa",
         "bank": "Bank transfer",
     }.get(rail, rail)
+
+
+async def set_current_slug(session: AsyncSession, shop: ShopRow, slug: str) -> None:
+    """Point `shop` at `slug` and keep slug_history consistent.
+
+    `slug_history.slug` is unique, so renaming back to one of the shop's own
+    retired slugs must reuse that row rather than insert a second one.
+    """
+    rows = (
+        await session.execute(
+            select(SlugHistoryRow).where(SlugHistoryRow.shop_id == shop.id)
+        )
+    ).scalars().all()
+    reused = None
+    for row in rows:
+        if row.slug == slug:
+            reused = row
+        elif row.is_current:
+            row.is_current = False
+
+    shop.slug = slug
+    if reused is not None:
+        reused.is_current = True
+        return
+    session.add(SlugHistoryRow(id=new_id(), shop_id=shop.id, slug=slug, is_current=True))
 
 
 def _initial_stages(slug: str) -> list[dict[str, Any]]:
@@ -124,7 +150,7 @@ class PublishService:
         if dispatch is not None:
             await dispatch(job_id)
         else:
-            asyncio.create_task(run_publish_job(job_id))
+            spawn_background_task(run_publish_job(job_id), name=f"publish:{job_id}")
         # Re-read for immediate status
         refreshed = await self._session.get(PublishJobRow, job_id)
         assert refreshed is not None
@@ -208,27 +234,7 @@ class PublishService:
         if clean == shop.slug:
             return SlugChangeOk(slug=clean, shopUrl=shop_url_for_slug(clean))
 
-        # Mark previous current as historical; keep mapping forever.
-        prev = (
-            await self._session.execute(
-                select(SlugHistoryRow).where(
-                    SlugHistoryRow.shop_id == shop.id,
-                    SlugHistoryRow.is_current.is_(True),
-                )
-            )
-        ).scalar_one_or_none()
-        if prev:
-            prev.is_current = False
-
-        shop.slug = clean
-        self._session.add(
-            SlugHistoryRow(
-                id=new_id(),
-                shop_id=shop.id,
-                slug=clean,
-                is_current=True,
-            )
-        )
+        await set_current_slug(self._session, shop, clean)
         await self._session.flush()
         return SlugChangeOk(slug=clean, shopUrl=shop_url_for_slug(clean))
 
@@ -293,7 +299,7 @@ class PublishService:
         shop = await self._session.get(ShopRow, product.shop_id)
         if shop is None:
             return PublishFailed(message="Shop missing for published product.")
-        draft = Draft.model_validate(product.payload)
+        draft = draft_from_payload(product.payload)
         changes_used = await self._slug_change_count(shop.id)
         summary = build_live_summary(shop, draft, slug_changes_remaining=SLUG_FREE_CHANGES - changes_used)
         return PublishDone(summary=summary)
@@ -375,7 +381,7 @@ async def run_publish_job(job_id: str) -> None:
                 await session.commit()
                 return
 
-            draft = Draft.model_validate(draft_row.payload)
+            draft = draft_from_payload(draft_row.payload)
             embed_text = " ".join(
                 filter(
                     None,
@@ -388,7 +394,7 @@ async def run_publish_job(job_id: str) -> None:
                 shop_id=shop.id,
                 draft_id=draft.id,
                 status="live" if draft.stock > 0 else "oos",
-                payload=draft.model_dump(mode="json"),
+                payload=draft_to_payload(draft, existing=draft_row.payload),
                 category=draft.category,
                 condition=draft.condition,
                 embedding=embedding,
@@ -397,21 +403,11 @@ async def run_publish_job(job_id: str) -> None:
             )
             session.add(product)
 
-            # Ensure slug history has current slug
-            existing_hist = (
-                await session.execute(
-                    select(SlugHistoryRow).where(SlugHistoryRow.slug == shop.slug)
-                )
-            ).scalar_one_or_none()
-            if existing_hist is None:
-                session.add(
-                    SlugHistoryRow(
-                        id=new_id(),
-                        shop_id=shop.id,
-                        slug=shop.slug,
-                        is_current=True,
-                    )
-                )
+            # Ensure this shop has its reservation row. Scoped to the shop: a
+            # row for the same slug under a *different* shop must not suppress
+            # it, or the shop starts with no reservation and silently gets an
+            # extra free slug change.
+            await set_current_slug(session, shop, shop.slug)
 
             for s in stages:
                 s["status"] = "done"

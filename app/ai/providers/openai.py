@@ -59,6 +59,14 @@ _SYSTEM_PROMPT = (
     "photo itself is the problem (low light, blurry, more than one unrelated item)."
 )
 
+_DESCRIPTION_SYSTEM_PROMPT = (
+    "A seller in Kigali, Rwanda is listing a product from a written description only — "
+    "there is no photo. Identify the product from their words. Do not guess a brand and "
+    "do not invent details they did not give; answer 'as described' for unstated material "
+    "or colour. Nothing can be verified without a photo, so keep confidence moderate at "
+    "best, and set unclear=true only when the description identifies no product at all."
+)
+
 
 class OpenAIVisionAnalyzer:
     def __init__(self, settings: Settings) -> None:
@@ -68,7 +76,8 @@ class OpenAIVisionAnalyzer:
         self._timeout = settings.ai_provider_timeout_seconds
 
     async def analyse(self, *, image_urls: list[str], hint: str | None) -> VisionExtraction:
-        if not image_urls:
+        described = (hint or "").strip()
+        if not image_urls and not described:
             return VisionExtraction(
                 item="unknown",
                 material="unknown",
@@ -82,10 +91,14 @@ class OpenAIVisionAnalyzer:
             raise RuntimeError("openai_api_key is not configured")
 
         content: list[dict] = [
-            {"type": "text", "text": f"Seller's own description: {hint or '(none given)'}"}
+            {"type": "text", "text": f"Seller's own description: {described or '(none given)'}"}
         ]
         for url in image_urls[:5]:
             content.append({"type": "image_url", "image_url": {"url": url}})
+
+        # No photo but a description is the seller's "build from description"
+        # path, not a failure — same schema, text only.
+        system_prompt = _SYSTEM_PROMPT if image_urls else _DESCRIPTION_SYSTEM_PROMPT
 
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             resp = await client.post(
@@ -94,7 +107,7 @@ class OpenAIVisionAnalyzer:
                 json={
                     "model": self._model,
                     "messages": [
-                        {"role": "system", "content": _SYSTEM_PROMPT},
+                        {"role": "system", "content": system_prompt},
                         {"role": "user", "content": content},
                     ],
                     "response_format": {

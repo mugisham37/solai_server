@@ -20,6 +20,18 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://solai:solai@localhost:5432/solai"
     redis_url: str = "redis://localhost:6379/0"
 
+    # A single inline generation holds a session for its whole run, so the pool
+    # has to cover concurrent generations plus ordinary requests, not just
+    # request concurrency. Waiting on a connection is better than failing, but
+    # not for long: a request that has queued 10s is already a lost seller.
+    db_pool_size: int = 20
+    db_max_overflow: int = 20
+    db_pool_timeout_seconds: float = 10.0
+    db_pool_recycle_seconds: int = 1800
+    # Echoing every statement is far too loud (and slow) to leave on with
+    # APP_DEBUG, which is on by default locally; opt in explicitly instead.
+    db_echo: bool = False
+
     draft_cookie_name: str = "solai_draft_token"
     draft_cookie_max_age_seconds: int = 60 * 60 * 24 * 30
     draft_max_images: int = 5
@@ -35,6 +47,13 @@ class Settings(BaseSettings):
 
     generation_allowance_per_day: int = 5
     generation_inline: bool = True
+    # Every generation event is appended to a Redis list so a reconnecting
+    # client can replay what it missed. Outlives a single generation by enough
+    # to cover a seller reopening the tab, not longer.
+    generation_event_log_ttl_seconds: int = 3600
+    # A stream with no new event for this long ends with an error event rather
+    # than keeping a connection (and the seller's spinner) alive forever.
+    generation_stream_idle_timeout_seconds: float = 120.0
     ai_provider_mode: str = "fake"
     ai_provider_timeout_seconds: float = 45.0
     ai_provider_max_retries: int = 1

@@ -85,8 +85,16 @@ AccountResult = Annotated[AccountOk | AccountFail, Field(discriminator="ok")]
 
 
 class CheckPhoneResponse(BaseModel):
+    """What the "this number already has a shop" screen is allowed to claim.
+
+    `productCount` and `joinedAt` exist so that screen can show real numbers
+    instead of placeholders; both stay None for an unregistered phone.
+    """
+
     registered: bool
     shopName: str | None = None
+    productCount: int | None = None
+    joinedAt: str | None = None
 
 
 class SendOtpOk(BaseModel):

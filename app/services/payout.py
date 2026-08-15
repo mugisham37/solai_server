@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import hash_token, mint_session_token, new_id
 from app.models.draft import DraftRow
+from app.models.publish import ProductRow, SlugHistoryRow
 from app.models.shop import IdempotencyKeyRow, PhoneVerificationRow, ShopRow, ShopSessionRow
 from app.otp.service import OtpService
 from app.payments.fake import FakePaymentProvider, PaymentProvider
-from app.schemas.draft import Draft
+from app.schemas.draft import Draft, draft_from_payload
 from app.schemas.payout import (
     PAYOUT_TERMS_VERSION,
     AccountFail,
@@ -55,7 +57,19 @@ class PayoutService:
         ).scalar_one_or_none()
         if row is None:
             return CheckPhoneResponse(registered=False)
-        return CheckPhoneResponse(registered=True, shopName=row.name)
+        product_count = (
+            await self._session.execute(
+                select(func.count())
+                .select_from(ProductRow)
+                .where(ProductRow.shop_id == row.id, ProductRow.status != "draft")
+            )
+        ).scalar_one()
+        return CheckPhoneResponse(
+            registered=True,
+            shopName=row.name,
+            productCount=int(product_count),
+            joinedAt=row.created_at.isoformat(),
+        )
 
     async def send_otp(
         self, phone_e164: str, channel: str, *, ip: str | None = None
@@ -138,7 +152,7 @@ class PayoutService:
 
         # Migrate draft onto shop (same row, reparent).
         draft_row.shop_id = shop_id
-        draft = Draft.model_validate(draft_row.payload)
+        draft = draft_from_payload(draft_row.payload)
 
         verification = PhoneVerificationRow(
             id=new_id(),
@@ -174,11 +188,22 @@ class PayoutService:
             taken = (
                 await self._session.execute(select(ShopRow).where(ShopRow.slug == candidate))
             ).scalar_one_or_none()
-            if taken is None:
+            # slug_history keeps retired slugs forever so old links keep
+            # resolving, so a slug freed by a rename is still not reusable —
+            # handing it to a new shop would route that shop's traffic to the
+            # previous owner's current slug.
+            historical = (
+                await self._session.execute(
+                    select(SlugHistoryRow).where(SlugHistoryRow.slug == candidate)
+                )
+            ).scalar_one_or_none()
+            if taken is None and historical is None:
                 return candidate
             suffix = f"-{i + 2}"
             candidate = f"{base[: 30 - len(suffix)]}{suffix}"
-        return f"{base[:20]}-{new_id()[:8]}"
+        # Lowercase hex only: the slug is the public URL and every lookup runs
+        # through sanitise_slug(), so a mixed-case suffix would never resolve.
+        return f"{base[:20]}-{secrets.token_hex(4)}"
 
     async def _store_idempotency(
         self, key: str, result: AccountOk | AccountFail

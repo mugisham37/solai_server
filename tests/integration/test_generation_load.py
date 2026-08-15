@@ -13,6 +13,7 @@ Postgres + Redis, not mocked.
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import time
 from collections.abc import AsyncIterator
@@ -28,6 +29,7 @@ from app.core.settings import get_settings
 
 get_settings.cache_clear()
 
+from app.core.tasks import pending_background_tasks  # noqa: E402
 from app.main import create_app  # noqa: E402
 from tests.integration.test_generation_api import _read_sse_result  # noqa: E402
 
@@ -98,3 +100,34 @@ async def test_concurrent_sse_generation_streams_do_not_cross_talk(
         f"{CONCURRENT_REQUESTS} concurrent generations took {elapsed:.1f}s — "
         "looks serialized rather than concurrent"
     )
+
+
+@pytest.mark.asyncio
+async def test_inline_generation_survives_garbage_collection(client: AsyncClient) -> None:
+    """Inline jobs must outlive a collection cycle.
+
+    `asyncio.create_task` only weakly references its task, so the inline
+    generation job used to be collectable mid-run: the seller's stream then
+    waited on events from a job that no longer existed, and the job's half-
+    finished Postgres connection poisoned the next request to reuse it.
+    Collecting aggressively while streams are open is what made that
+    reproducible.
+    """
+
+    async def collect_aggressively() -> None:
+        for _ in range(40):
+            gc.collect()
+            await asyncio.sleep(0.05)
+
+    collector = asyncio.create_task(collect_aggressively())
+    try:
+        results = await asyncio.gather(*(_run_one_generation(client, i) for i in range(5)))
+    finally:
+        collector.cancel()
+
+    for draft_id, result in results:
+        assert result["outcome"] == "draft", result
+        assert result["draft"]["id"] == draft_id
+
+    # Nothing should still be holding a slot once every stream has its result.
+    assert pending_background_tasks() == 0

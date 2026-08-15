@@ -182,6 +182,46 @@ PLACEHOLDER_SVG = (
 )
 
 
+SIDECAR_PREFIX = "_"
+
+
+def payload_sidecars(payload: Any) -> dict[str, Any]:
+    """Underscore-prefixed keys stored next to a Draft in the same JSONB blob.
+
+    `_shareCaptions` is the current one: generation produces it, share consumes
+    it, and it is deliberately not part of the wire Draft.
+    """
+    if not isinstance(payload, dict):
+        return {}
+    return {k: v for k, v in payload.items() if k.startswith(SIDECAR_PREFIX)}
+
+
+def draft_from_payload(payload: Any) -> Draft:
+    """Read a stored draft/product payload, tolerating sidecar keys.
+
+    `Draft` forbids extras so the wire contract stays exact, which means the
+    stored blob cannot be validated directly once a sidecar is present.
+    """
+    if isinstance(payload, dict):
+        payload = {k: v for k, v in payload.items() if not k.startswith(SIDECAR_PREFIX)}
+    return Draft.model_validate(payload)
+
+
+def draft_to_payload(
+    draft: Draft,
+    *,
+    existing: Any = None,
+    sidecars: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Serialise a Draft for storage, carrying sidecars from `existing` across
+    so an unrelated write (autosave, rewrite) cannot silently drop them."""
+    payload: dict[str, Any] = draft.model_dump(mode="json")
+    payload.update(payload_sidecars(existing))
+    if sidecars:
+        payload.update(sidecars)
+    return payload
+
+
 def empty_draft_skeleton(draft_id: str) -> Draft:
     """Minimal valid Draft created at session start (pre-generation)."""
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")

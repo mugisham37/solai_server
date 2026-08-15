@@ -1,4 +1,3 @@
-import asyncio
 from collections.abc import Awaitable, Callable
 
 from arq import ArqRedis
@@ -9,6 +8,7 @@ from app.api.deps import AppSettings, ArqPool, DbSession, DraftToken
 from app.core.errors import UnauthorizedError
 from app.core.security import hash_token
 from app.core.settings import Settings
+from app.core.tasks import spawn_background_task
 from app.models.draft import DraftRow
 from app.schemas.publish import (
     PublishStatus,
@@ -41,7 +41,7 @@ def _make_dispatch(
 ) -> Callable[[str], Awaitable[None]]:
     async def dispatch(job_id: str) -> None:
         if settings.generation_inline or arq_pool is None:
-            asyncio.create_task(run_publish_job(job_id))
+            spawn_background_task(run_publish_job(job_id), name=f"publish:{job_id}")
         else:
             await arq_pool.enqueue_job("arq_run_publish_job", job_id)
 

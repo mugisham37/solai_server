@@ -1,4 +1,3 @@
-import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -18,10 +17,12 @@ from app.api.routes import webhooks as webhook_routes
 from app.core.db import dispose_db, init_db
 from app.core.errors import AppError
 from app.core.logging import configure_logging, get_logger
-from app.core.metrics import REQUEST_COUNT, REQUEST_LATENCY, metrics_payload
+from app.core.metrics import metrics_payload
 from app.core.observability import configure_observability, instrument_fastapi
 from app.core.secrets import validate_secrets
 from app.core.settings import get_settings
+from app.core.tasks import drain_background_tasks
+from app.middleware.metrics import MetricsMiddleware
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.request_id import RequestIdMiddleware
 from app.storage.s3 import S3StorageClient
@@ -58,6 +59,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        # Inline jobs run in this process, so tearing the pools down while one
+        # is mid-write is what produces half-published shops.
+        await drain_background_tasks()
         if arq_pool is not None:
             await arq_pool.aclose()
         await redis.aclose()
@@ -89,22 +93,7 @@ def create_app() -> FastAPI:
         limit=settings.buyer_rate_limit_per_minute,
         window_seconds=60,
     )
-
-    @app.middleware("http")
-    async def metrics_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
-        if not settings.metrics_enabled or request.url.path == "/metrics":
-            return await call_next(request)
-        start = time.perf_counter()
-        response = await call_next(request)
-        elapsed = time.perf_counter() - start
-        # Low-cardinality path label: first 3 segments
-        parts = [p for p in request.url.path.split("/") if p][:3]
-        path = "/" + "/".join(parts) if parts else "/"
-        REQUEST_LATENCY.labels(method=request.method, path=path).observe(elapsed)
-        REQUEST_COUNT.labels(
-            method=request.method, path=path, status=str(response.status_code)
-        ).inc()
-        return response
+    app.add_middleware(MetricsMiddleware, enabled=settings.metrics_enabled)
 
     @app.exception_handler(AppError)
     async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:

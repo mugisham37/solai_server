@@ -38,7 +38,9 @@ async def run_generation_analyse_job(job_id: str, subject_key: str) -> None:
             await session.commit()
 
             async def sink(event: Any) -> None:
-                await publish_generation_event(redis, job_id, event)
+                await publish_generation_event(
+                    redis, job_id, event, ttl_seconds=settings.generation_event_log_ttl_seconds
+                )
 
             orch = GenerationOrchestrator(session, get_providers(), settings, publish=sink)
             input_data = AnalyseAndBuildInput.model_validate(job.input_payload)
@@ -46,7 +48,12 @@ async def run_generation_analyse_job(job_id: str, subject_key: str) -> None:
                 job=job, input_data=input_data, subject_key=subject_key
             )
             await session.commit()
-            await publish_generation_result(redis, job_id, result.model_dump(mode="json"))
+            await publish_generation_result(
+                redis,
+                job_id,
+                result.model_dump(mode="json"),
+                ttl_seconds=settings.generation_event_log_ttl_seconds,
+            )
     except Exception as exc:  # noqa: BLE001
         async with factory() as session:
             job = await session.get(GenerationJobRow, job_id)
@@ -59,7 +66,12 @@ async def run_generation_analyse_job(job_id: str, subject_key: str) -> None:
                     "chargedAllowance": bool(job.charged_allowance),
                 }
                 await session.commit()
-                await publish_generation_result(redis, job_id, job.result_payload)
+                await publish_generation_result(
+                    redis,
+                    job_id,
+                    job.result_payload,
+                    ttl_seconds=settings.generation_event_log_ttl_seconds,
+                )
     finally:
         await redis.aclose()
 
@@ -78,7 +90,9 @@ async def run_generation_scenes_job(
             job.status = "running"
 
             async def sink(event: Any) -> None:
-                await publish_generation_event(redis, job_id, event)
+                await publish_generation_event(
+                    redis, job_id, event, ttl_seconds=settings.generation_event_log_ttl_seconds
+                )
 
             orch = GenerationOrchestrator(sess, get_providers(), settings, publish=sink)
             result = await orch.regenerate_scenes(
@@ -88,7 +102,12 @@ async def run_generation_scenes_job(
             job.charged_allowance = True
             job.result_payload = result
             await sess.commit()
-            await publish_generation_result(redis, job_id, result)
+            await publish_generation_result(
+                redis,
+                job_id,
+                result,
+                ttl_seconds=settings.generation_event_log_ttl_seconds,
+            )
     except Exception as exc:  # noqa: BLE001
         async with factory() as sess:
             job = await sess.get(GenerationJobRow, job_id)

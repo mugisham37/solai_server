@@ -129,4 +129,10 @@ async def test_payout_account_flow(client: AsyncClient) -> None:
     assert again.json()["accountId"] == body["accountId"]
 
     registered = await client.get(f"/v1/payout/phone/{phone}")
-    assert registered.json()["registered"] is True
+    check_body = registered.json()
+    assert check_body["registered"] is True
+    # The "already registered" screen shows these; they have to be real, so an
+    # unpublished shop is honestly zero products rather than a filler count.
+    assert check_body["shopName"] == "Amara Beads"
+    assert check_body["productCount"] == 0
+    assert datetime.fromisoformat(check_body["joinedAt"]) <= datetime.now(timezone.utc)

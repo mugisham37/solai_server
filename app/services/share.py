@@ -9,7 +9,7 @@ from app.core.errors import NotFoundError, ValidationAppError
 from app.models.draft import DraftRow
 from app.models.publish import ProductRow, ShareChecklistRow
 from app.models.shop import ShopRow
-from app.schemas.draft import Draft
+from app.schemas.draft import draft_from_payload
 from app.schemas.publish import shop_url_for_slug
 from app.schemas.share import (
     CHECKLIST_IDS,
@@ -78,7 +78,7 @@ class ShareService:
 
         draft_row = await self._session.get(DraftRow, draft_id)
         payload = product.payload
-        draft = Draft.model_validate(payload)
+        draft = draft_from_payload(payload)
         title = draft.title.get("en") or next(iter(draft.title.values()), "Listing")
         shop_url = shop_url_for_slug(shop.slug)
         captions = None

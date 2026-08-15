@@ -49,6 +49,26 @@ more than one unrelated item, item not visible) — set confidence low in that c
 Do not guess a brand. Do not invent details you cannot see. If you are not confident, \
 say so honestly via a low confidence value rather than fabricating specifics."""
 
+_DESCRIPTION_PROMPT = """A seller in Kigali, Rwanda is listing a product and has given only \
+a written description — there is no photo. Identify the product from their words.
+
+Seller's description: {hint}
+
+Respond with ONLY a JSON object, no markdown fences, matching exactly this shape:
+{{
+  "item": "short noun phrase for what the item is",
+  "material": "primary material if stated or clearly implied, else \\"as described\\"",
+  "color": "colour if stated, else \\"as described\\"",
+  "category": "one of: {categories}",
+  "condition_guess": "one of: new, used-good, used-fair",
+  "confidence": 0.0 to 1.0, how confident you are this identification is correct,
+  "unclear": true only if the description is too vague to identify any product at all,
+  "issues": ["short phrase per problem"] if unclear is true, else []
+}}
+
+Do not guess a brand. Do not invent details the seller did not give — say \\"as described\\" \
+instead. Without a photo you cannot verify anything, so keep confidence moderate at best."""
+
 
 class GeminiVisionAnalyzer:
     def __init__(self, settings: Settings) -> None:
@@ -58,7 +78,8 @@ class GeminiVisionAnalyzer:
         self._timeout = settings.ai_provider_timeout_seconds
 
     async def analyse(self, *, image_urls: list[str], hint: str | None) -> VisionExtraction:
-        if not image_urls:
+        described = (hint or "").strip()
+        if not image_urls and not described:
             return VisionExtraction(
                 item="unknown",
                 material="unknown",
@@ -71,11 +92,15 @@ class GeminiVisionAnalyzer:
         if not self._api_key:
             raise RuntimeError("gemini_api_key is not configured")
 
+        # No photo but a description is the seller's "build from description"
+        # path, not a failure — same schema, text only.
+        prompt = _VISION_PROMPT if image_urls else _DESCRIPTION_PROMPT
+
         async with httpx.AsyncClient(timeout=self._timeout) as client:
             parts: list[dict] = [
                 {
-                    "text": _VISION_PROMPT.format(
-                        hint=hint or "(none given)",
+                    "text": prompt.format(
+                        hint=described or "(none given)",
                         categories=", ".join(_ALLOWED_CATEGORIES),
                     )
                 }

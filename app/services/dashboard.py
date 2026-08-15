@@ -40,8 +40,9 @@ from app.schemas.dashboard import (
     SaveProductInput,
     SaveShopSettingsInput,
 )
-from app.schemas.draft import Draft
+from app.schemas.draft import draft_from_payload, draft_to_payload
 from app.services.ledger import append_ledger, sum_ledger
+from app.services.publish import set_current_slug
 from app.services.slug import sanitise_slug
 from app.services.slug_rules import is_reserved_slug
 
@@ -165,7 +166,7 @@ class DashboardService:
         )
 
     def _product_row_to_dashboard(self, row: ProductRow, views: int, sold: int) -> DashboardProduct:
-        draft = Draft.model_validate(row.payload)
+        draft = draft_from_payload(row.payload)
         title = draft.title.get("en") or next(iter(draft.title.values()), "Listing")
         desc = draft.description.get("en") or next(iter(draft.description.values()), "")
         return DashboardProduct(
@@ -533,7 +534,7 @@ class DashboardService:
         name = input_data.name.strip()
         if not name or input_data.priceMinor <= 0 or input_data.stock < 0:
             return {"ok": False, "error": "validation"}
-        draft = Draft.model_validate(row.payload)
+        draft = draft_from_payload(row.payload)
         status = resolve_product_status(input_data.stock, input_data.onSale)
         updated = draft.model_copy(
             update={
@@ -543,7 +544,7 @@ class DashboardService:
                 "price": draft.price.model_copy(update={"amountMinor": input_data.priceMinor}),
             }
         )
-        row.payload = updated.model_dump(mode="json")
+        row.payload = draft_to_payload(updated, existing=row.payload)
         row.status = status
         await self._session.flush()
         product = self._product_row_to_dashboard(
@@ -571,22 +572,7 @@ class DashboardService:
                 )
             ).scalar_one_or_none()
             if owner is None or owner.shop_id == shop.id:
-                prev = (
-                    await self._session.execute(
-                        select(SlugHistoryRow).where(
-                            SlugHistoryRow.shop_id == shop.id,
-                            SlugHistoryRow.is_current.is_(True),
-                        )
-                    )
-                ).scalar_one_or_none()
-                if prev:
-                    prev.is_current = False
-                shop.slug = clean
-                self._session.add(
-                    SlugHistoryRow(
-                        id=new_id(), shop_id=shop.id, slug=clean, is_current=True
-                    )
-                )
+                await set_current_slug(self._session, shop, clean)
         shop.city = input_data.city.strip() or shop.city
         shop.lang = input_data.lang
         shop.delivery_enabled = input_data.deliveryEnabled

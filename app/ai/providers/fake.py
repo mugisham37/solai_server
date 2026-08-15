@@ -43,14 +43,26 @@ class FakeVisionAnalyzer:
         self, *, image_urls: list[str], hint: str | None
     ) -> VisionExtraction:
         if not image_urls:
+            described = (hint or "").strip()
+            if not described:
+                return VisionExtraction(
+                    item="unknown",
+                    material="unknown",
+                    color="unknown",
+                    category="General goods",
+                    confidence=0.2,
+                    unclear=True,
+                    issues=["No photo provided", "Cannot identify the item"],
+                )
+            # Description-only build: the seller's words are the only evidence,
+            # so confidence sits below the photo path but above the unclear cut.
             return VisionExtraction(
-                item="unknown",
-                material="unknown",
-                color="unknown",
+                item=described[:80],
+                material="as described",
+                color="as described",
                 category="General goods",
-                confidence=0.2,
-                unclear=True,
-                issues=["No photo provided", "Cannot identify the item"],
+                condition_guess="new",
+                confidence=0.6,
             )
         hint_l = (hint or "").lower()
         if "dark" in hint_l or "blur" in hint_l:

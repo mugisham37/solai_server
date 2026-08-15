@@ -15,10 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.registry import get_providers
 from app.api.deps import AppSettings, ArqPool, DbSession, DraftToken
-from app.core.db import get_session_factory
+from app.core.db import get_session_factory, session_scope
 from app.core.errors import NotFoundError, UnauthorizedError, ValidationAppError
 from app.core.security import hash_token, new_id
 from app.core.settings import Settings
+from app.core.tasks import spawn_background_task
 from app.models.draft import DraftRow
 from app.models.generation import GenerationJobRow
 from app.schemas.generation import (
@@ -28,10 +29,13 @@ from app.schemas.generation import (
     RewriteDescriptionResult,
 )
 from app.services.generation import GenerationOrchestrator, subject_key_for_token
-from app.services.generation_events import generation_channel
+from app.services.generation_events import generation_channel, read_generation_events
 from app.workers.jobs import run_generation_analyse_job, run_generation_scenes_job
 
 router = APIRouter(prefix="/v1/generation", tags=["generation"])
+
+# How long a stream stays silent before it falls back to reading the job row.
+_TERMINAL_CHECK_SECONDS = 5.0
 
 
 async def _require_draft(session: AsyncSession, draft_id: str, token: str) -> DraftRow:
@@ -47,7 +51,9 @@ async def _dispatch_analyse(
     settings: Settings, pool: ArqRedis | None, job_id: str, subject: str
 ) -> None:
     if settings.generation_inline or pool is None:
-        asyncio.create_task(run_generation_analyse_job(job_id, subject))
+        spawn_background_task(
+            run_generation_analyse_job(job_id, subject), name=f"generation-analyse:{job_id}"
+        )
     else:
         await pool.enqueue_job("arq_run_generation_analyse_job", job_id, subject)
 
@@ -60,7 +66,9 @@ async def _dispatch_scenes(
     body: RegenerateScenesInput,
 ) -> None:
     if settings.generation_inline or pool is None:
-        asyncio.create_task(run_generation_scenes_job(job_id, subject, body))
+        spawn_background_task(
+            run_generation_scenes_job(job_id, subject, body), name=f"generation-scenes:{job_id}"
+        )
     else:
         await pool.enqueue_job(
             "arq_run_generation_scenes_job", job_id, subject, body.model_dump(mode="json")
@@ -71,29 +79,33 @@ async def _dispatch_scenes(
 async def analyse_and_build(
     body: AnalyseAndBuildInput,
     request: Request,
-    session: DbSession,
     token: DraftToken,
     settings: AppSettings,
     arq_pool: ArqPool,
 ) -> StreamingResponse:
     if not body.draftId:
         raise ValidationAppError("draftId is required", code="missing_draft_id")
-    await _require_draft(session, body.draftId, token)
 
-    job = GenerationJobRow(
-        id=new_id(),
-        draft_id=body.draftId,
-        idempotency_key=body.idempotencyKey,
-        kind="analyse",
-        status="queued",
-        charged_allowance=False,
-        input_payload=body.model_dump(mode="json"),
-    )
-    session.add(job)
-    await session.flush()
-    job_id = job.id
+    # Deliberately not the request-scoped DbSession dependency: FastAPI holds a
+    # yield-dependency open until the response finishes, which for SSE means one
+    # Postgres connection pinned per open stream. Enough concurrent sellers and
+    # the pool is fully held by streams waiting on jobs that can no longer get a
+    # connection to run.
+    async with session_scope() as session:
+        await _require_draft(session, body.draftId, token)
+        job = GenerationJobRow(
+            id=new_id(),
+            draft_id=body.draftId,
+            idempotency_key=body.idempotencyKey,
+            kind="analyse",
+            status="queued",
+            charged_allowance=False,
+            input_payload=body.model_dump(mode="json"),
+        )
+        session.add(job)
+        await session.flush()
+        job_id = job.id
     subject = subject_key_for_token(token)
-    await session.commit()
 
     # Inline (asyncio.create_task) for local/dev; Arq worker takes over when
     # GENERATION_INLINE=false, so generation survives an API restart / the
@@ -112,44 +124,146 @@ async def analyse_and_build(
     )
 
 
+def _last_event_id(request: Request) -> int:
+    raw = (
+        request.headers.get("last-event-id")
+        or request.headers.get("x-solai-last-event-id")
+        or request.query_params.get("lastEventId")
+        or "0"
+    )
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+@router.get("/jobs/{job_id}/events")
+async def resume_generation_stream(
+    job_id: str,
+    request: Request,
+    token: DraftToken,
+    settings: AppSettings,
+) -> StreamingResponse:
+    """Reattach to a running job instead of starting a second one.
+
+    Called when the seller's connection dropped or the tab was backgrounded;
+    `Last-Event-ID` (or `?lastEventId=`) makes the replay resume rather than
+    repeat.
+    """
+    async with session_scope() as session:
+        job = await session.get(GenerationJobRow, job_id)
+        if job is None:
+            raise NotFoundError("Generation job not found")
+        await _require_draft(session, job.draft_id, token)
+
+    return StreamingResponse(
+        _sse_stream(request, settings, job_id, last_event_id=_last_event_id(request)),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "X-Solai-Generation-Job-Id": job_id,
+        },
+    )
+
+
 async def _sse_stream(
-    request: Request, settings: Settings, job_id: str
+    request: Request,
+    settings: Settings,
+    job_id: str,
+    *,
+    last_event_id: int = 0,
 ) -> AsyncIterator[str]:
+    """Stream a job's events from `last_event_id` onward.
+
+    The Redis event log is authoritative and pub/sub is only a wakeup, so an
+    event emitted before this response subscribed is still delivered, and a
+    reconnect can resume mid-generation instead of restarting the job.
+    """
     redis = Redis.from_url(settings.redis_url, decode_responses=True)
     pubsub = redis.pubsub()
     await pubsub.subscribe(generation_channel(job_id))
+    cursor = max(0, last_event_id)
+    idle_seconds = 0.0
+    since_terminal_check = _TERMINAL_CHECK_SECONDS
     try:
-        # Replay result if job already finished (reconnect / race).
-        factory = get_session_factory()
-        async with factory() as session:
-            job = await session.get(GenerationJobRow, job_id)
-            if job and job.result_payload:
-                yield _sse("result", {"type": "result", "result": job.result_payload})
-                return
-
         while True:
-            if await request.is_disconnected():
-                break
+            events = await read_generation_events(redis, job_id, after_index=cursor)
+            for index, payload in events:
+                cursor = index
+                event_type = str(payload.get("type", "message"))
+                yield _sse(event_type, payload, event_id=index)
+                if event_type == "result":
+                    return
+
+            if events:
+                idle_seconds = 0.0
+            else:
+                # A job can die before emitting anything (killed process, lost
+                # worker), leaving a log that stays empty forever. The row is the
+                # fallback so the client still gets a terminal event — but
+                # reading it costs a database round trip, and one per stream per
+                # second is enough to exhaust the pool during a generation
+                # burst, so only look on the slow cadence.
+                if since_terminal_check >= _TERMINAL_CHECK_SECONDS:
+                    since_terminal_check = 0.0
+                    terminal = await _terminal_result(job_id)
+                    if terminal is not None:
+                        yield _sse(
+                            "result", {"type": "result", "result": terminal}, event_id=cursor + 1
+                        )
+                        return
+                if idle_seconds >= settings.generation_stream_idle_timeout_seconds:
+                    yield _sse(
+                        "result",
+                        {
+                            "type": "result",
+                            "result": {
+                                "outcome": "error",
+                                "message": "Generation timed out.",
+                                "chargedAllowance": False,
+                            },
+                        },
+                        event_id=cursor + 1,
+                    )
+                    return
+
             message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0)
             if message is None:
+                idle_seconds += 1.0
+                since_terminal_check += 1.0
                 yield ": keepalive\n\n"
-                continue
-            data = message.get("data")
-            if not isinstance(data, str):
-                continue
-            payload = json.loads(data)
-            event_type = payload.get("type", "message")
-            yield _sse(event_type, payload)
-            if event_type == "result":
-                break
     finally:
         await pubsub.unsubscribe(generation_channel(job_id))
         await pubsub.aclose()
         await redis.aclose()
 
 
-def _sse(event: str, payload: dict[str, Any]) -> str:
-    return f"event: {event}\ndata: {json.dumps(payload)}\n\n"
+async def _terminal_result(job_id: str) -> dict[str, Any] | None:
+    factory = get_session_factory()
+    async with factory() as session:
+        job = await session.get(GenerationJobRow, job_id)
+        if job is None:
+            return {
+                "outcome": "error",
+                "message": "Generation job not found.",
+                "chargedAllowance": False,
+            }
+        if job.result_payload:
+            return dict(job.result_payload)
+        if job.status == "failed":
+            return {
+                "outcome": "error",
+                "message": job.error_message or "Generation failed.",
+                "chargedAllowance": bool(job.charged_allowance),
+            }
+    return None
+
+
+def _sse(event: str, payload: dict[str, Any], *, event_id: int | None = None) -> str:
+    prefix = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{prefix}event: {event}\ndata: {json.dumps(payload)}\n\n"
 
 
 @router.post("/rewrite", response_model=RewriteDescriptionResult)
@@ -187,26 +301,26 @@ async def rewrite_description(
 async def regenerate_scenes(
     body: RegenerateScenesInput,
     request: Request,
-    session: DbSession,
     token: DraftToken,
     settings: AppSettings,
     arq_pool: ArqPool,
 ) -> StreamingResponse:
-    await _require_draft(session, body.draft.id, token)
-    job = GenerationJobRow(
-        id=new_id(),
-        draft_id=body.draft.id,
-        idempotency_key=body.idempotencyKey,
-        kind="scenes",
-        status="queued",
-        charged_allowance=False,
-        input_payload=body.model_dump(mode="json"),
-    )
-    session.add(job)
-    await session.flush()
-    job_id = job.id
+    # Same connection-lifetime reasoning as /analyse above.
+    async with session_scope() as session:
+        await _require_draft(session, body.draft.id, token)
+        job = GenerationJobRow(
+            id=new_id(),
+            draft_id=body.draft.id,
+            idempotency_key=body.idempotencyKey,
+            kind="scenes",
+            status="queued",
+            charged_allowance=False,
+            input_payload=body.model_dump(mode="json"),
+        )
+        session.add(job)
+        await session.flush()
+        job_id = job.id
     subject = subject_key_for_token(token)
-    await session.commit()
 
     await _dispatch_scenes(settings, arq_pool, job_id, subject, body)
 

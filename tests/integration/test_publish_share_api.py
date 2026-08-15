@@ -157,6 +157,48 @@ async def test_publish_and_share_flow(client: AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
+async def test_slug_free_change_quota_survives_slug_reuse(client: AsyncClient) -> None:
+    """Two shops registered under the same name must each get exactly one free
+    slug change. slug_history is global and unique, so a shop whose reservation
+    row was suppressed by another shop's history silently got two changes — and
+    would also have had its traffic resolved to the other shop's slug."""
+    import secrets
+
+    for _ in range(2):
+        phone = f"+250788{secrets.randbelow(10_000_000):07d}"
+        draft_id, token = await _create_shop_with_draft(client, phone)
+        headers = {"X-Solai-Draft-Token": token}
+        await client.post(f"/v1/publish/{draft_id}/start", headers=headers)
+        for _attempt in range(40):
+            status = (
+                await client.get(f"/v1/publish/{draft_id}/status", headers=headers)
+            ).json()
+            if status["phase"] in {"done", "failed"}:
+                break
+            await asyncio.sleep(0.05)
+        assert status["phase"] == "done", status
+
+        slug = status["summary"]["shopSlug"]
+        # The shop's own slug must resolve to itself, never to an earlier owner.
+        assert (await client.get(f"/v1/publish/resolve/{slug}")).json()["slug"] == slug
+
+        first = await client.post(
+            f"/v1/publish/{draft_id}/slug",
+            headers=headers,
+            json={"slug": f"amara-{secrets.token_hex(3)}"},
+        )
+        assert first.json()["ok"] is True, first.text
+
+        second = await client.post(
+            f"/v1/publish/{draft_id}/slug",
+            headers=headers,
+            json={"slug": f"amara-{secrets.token_hex(3)}"},
+        )
+        assert second.json()["ok"] is False, second.text
+        assert second.json()["reason"] == "no-changes-left"
+
+
+@pytest.mark.asyncio
 async def test_reserved_slug_helper() -> None:
     from app.services.slug_rules import is_reserved_slug
 

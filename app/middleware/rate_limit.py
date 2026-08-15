@@ -1,14 +1,16 @@
-"""Redis sliding-window rate limiter for public buyer endpoints."""
+"""Redis sliding-window rate limiter for public buyer endpoints.
+
+Pure ASGI for the same reason as RequestIdMiddleware: no per-request response
+relay, so streaming responses pass straight through.
+"""
 
 from __future__ import annotations
 
 import time
-from typing import Callable
 
-from fastapi import Request, Response
 from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import ASGIApp
+from starlette.requests import Request
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 # Paths that accept unauthenticated traffic and need IP throttling.
 LIMITED_PREFIXES = (
@@ -17,7 +19,7 @@ LIMITED_PREFIXES = (
 )
 
 
-class RateLimitMiddleware(BaseHTTPMiddleware):
+class RateLimitMiddleware:
     def __init__(
         self,
         app: ASGIApp,
@@ -25,7 +27,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         limit: int = 60,
         window_seconds: int = 60,
     ) -> None:
-        super().__init__(app)
+        self.app = app
         self._limit = limit
         self._window = window_seconds
 
@@ -34,13 +36,18 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return False
         return any(path.startswith(p) for p in LIMITED_PREFIXES)
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if not self._should_limit(request.url.path, request.method):
-            return await call_next(request)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not self._should_limit(
+            scope.get("path", ""), scope.get("method", "")
+        ):
+            await self.app(scope, receive, send)
+            return
 
+        request = Request(scope, receive)
         redis = getattr(request.app.state, "redis", None)
         if redis is None:
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         client = request.client.host if request.client else "unknown"
         forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
@@ -52,10 +59,11 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             if count == 1:
                 await redis.expire(key, self._window + 1)
         except Exception:  # noqa: BLE001 — fail open if Redis blips
-            return await call_next(request)
+            await self.app(scope, receive, send)
+            return
 
         if count > self._limit:
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=429,
                 content={
                     "ok": False,
@@ -64,4 +72,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 },
                 headers={"Retry-After": str(self._window)},
             )
-        return await call_next(request)
+            await response(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)

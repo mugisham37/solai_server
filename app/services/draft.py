@@ -11,6 +11,8 @@ from app.schemas.draft import (
     ALLOWED_UPLOAD_EXTENSIONS,
     Draft,
     UploadUrlResponse,
+    draft_from_payload,
+    draft_to_payload,
     empty_draft_skeleton,
 )
 from app.storage.s3 import S3StorageClient, draft_object_key, guess_content_type
@@ -44,7 +46,7 @@ class DraftService:
 
     async def get_draft(self, draft_id: str, *, session_token: str) -> Draft:
         row = await self._require_owned(draft_id, session_token)
-        return Draft.model_validate(row.payload)
+        return draft_from_payload(row.payload)
 
     async def put_draft(self, draft_id: str, draft: Draft, *, session_token: str) -> None:
         row = await self._require_owned(draft_id, session_token)
@@ -53,7 +55,7 @@ class DraftService:
         if draft.images.original.locked is not True:
             raise ValidationAppError("Original must stay locked", code="original_unlocked")
 
-        existing = Draft.model_validate(row.payload)
+        existing = draft_from_payload(row.payload)
         # Provenance: original image identity cannot be swapped by a buggy/malicious client.
         if draft.images.original.id != existing.images.original.id:
             raise ValidationAppError(
@@ -70,7 +72,7 @@ class DraftService:
 
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         updated = draft.model_copy(update={"updatedAt": now, "createdAt": existing.createdAt})
-        row.payload = updated.model_dump(mode="json")
+        row.payload = draft_to_payload(updated, existing=row.payload)
         await self._repo.save(row)
 
     async def create_upload_url(

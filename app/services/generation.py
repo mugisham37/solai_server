@@ -24,6 +24,8 @@ from app.schemas.draft import (
     DraftImageCollection,
     PriceSuggestion,
     ProvenanceMetadata,
+    draft_from_payload,
+    draft_to_payload,
 )
 from app.schemas.generation import (
     GENERATION_STAGES,
@@ -370,7 +372,7 @@ class GenerationOrchestrator:
         existing = await self._session.get(DraftRow, draft_id)
         if existing is None:
             raise NotFoundError("Draft not found")
-        current = Draft.model_validate(existing.payload)
+        current = draft_from_payload(existing.payload)
         now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
         # Keep locked original; refresh URL if client uploaded a real photo.
@@ -440,10 +442,11 @@ class GenerationOrchestrator:
         row = await self._session.get(DraftRow, draft.id)
         if row is None:
             return
-        payload = draft.model_dump(mode="json")
-        if captions:
-            payload["_shareCaptions"] = captions
-        row.payload = payload
+        row.payload = draft_to_payload(
+            draft,
+            existing=row.payload,
+            sidecars={"_shareCaptions": captions} if captions else None,
+        )
         await self._session.flush()
 
     async def _persist_result(
