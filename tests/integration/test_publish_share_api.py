@@ -206,3 +206,64 @@ async def test_reserved_slug_helper() -> None:
     assert is_reserved_slug("nike-shop")
     assert is_reserved_slug("admin")
     assert not is_reserved_slug("amara-beads")
+
+
+@pytest.mark.asyncio
+async def test_publish_failure_before_final_commit_leaves_nothing_published(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The product row is only committed in run_publish_job's final commit,
+    after session.add(product) — a crash after that add but before the commit
+    (e.g. the DB/infra blipping) must roll back cleanly rather than leave a
+    half-published product, per the frontend's "a failure means nothing was
+    written" contract for the Live step."""
+    import secrets as secrets_mod
+
+    from sqlalchemy import select
+
+    from app.core.db import get_session_factory
+    from app.core.security import new_id
+    from app.models.draft import DraftRow
+    from app.models.publish import ProductRow, PublishJobRow
+    from app.services import publish as publish_module
+
+    draft_id, _token = await _create_shop_with_draft(
+        client, f"+250788{secrets_mod.randbelow(10_000_000):07d}"
+    )
+
+    factory = get_session_factory()
+    async with factory() as session:
+        draft_row = await session.get(DraftRow, draft_id)
+        assert draft_row is not None and draft_row.shop_id
+
+        async def boom(*args: object, **kwargs: object) -> None:
+            raise RuntimeError("simulated infra failure after product staged")
+
+        # Patch the call that runs *after* session.add(product) but *before*
+        # the final commit — proves a late failure still rolls the add back.
+        monkeypatch.setattr(publish_module, "set_current_slug", boom)
+
+        job = PublishJobRow(
+            id=new_id(),
+            draft_id=draft_id,
+            shop_id=draft_row.shop_id,
+            status="queued",
+            progress=0,
+            stages=publish_module._initial_stages("temp-slug"),
+            slug="temp-slug",
+        )
+        session.add(job)
+        await session.commit()
+        job_id = job.id
+
+    await publish_module.run_publish_job(job_id)
+
+    async with factory() as session:
+        refreshed = await session.get(PublishJobRow, job_id)
+        assert refreshed is not None
+        assert refreshed.status == "failed", refreshed.error_message
+
+        product = (
+            await session.execute(select(ProductRow).where(ProductRow.draft_id == draft_id))
+        ).scalar_one_or_none()
+        assert product is None, "product must not exist when the job failed before commit"

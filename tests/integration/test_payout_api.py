@@ -55,6 +55,9 @@ async def test_payout_account_flow(client: AsyncClient) -> None:
     )
     assert send.status_code == 200
     assert send.json()["ok"] is True
+    # Server-authoritative so the frontend's resend countdown can't drift
+    # from what OTP_RESEND_SECONDS actually enforces.
+    assert send.json()["resendAfterSeconds"] == 30
 
     bad = await client.post(
         "/v1/payout/otp/verify",

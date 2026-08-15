@@ -99,6 +99,7 @@ class CheckPhoneResponse(BaseModel):
 
 class SendOtpOk(BaseModel):
     ok: Literal[True] = True
+    resendAfterSeconds: int = OTP_RESEND_SECONDS
 
 
 class SendOtpFail(BaseModel):
