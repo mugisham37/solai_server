@@ -48,10 +48,13 @@ class OtpService:
         channel: Literal["sms", "voice"],
         *,
         ip: str | None = None,
-        phone_already_registered: bool = False,
+        purpose: Literal["signup", "signin"] = "signup",
+        phone_registered: bool = False,
     ) -> SendOtpResult:
-        if phone_already_registered:
+        if purpose == "signup" and phone_registered:
             return SendOtpFail(code="in_use", message="Phone already registered")
+        if purpose == "signin" and not phone_registered:
+            return SendOtpFail(code="not_found", message="No shop found for this phone number")
 
         if await self._is_locked(phone_e164):
             until = await self._lockout_until(phone_e164)

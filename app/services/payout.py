@@ -26,6 +26,9 @@ from app.schemas.payout import (
     HolderInfo,
     NameEnquiryInput,
     SendOtpResult,
+    SignInFail,
+    SignInOk,
+    SignInResult,
     VerifyOtpResult,
 )
 
@@ -51,10 +54,13 @@ class PayoutService:
         self._otp = otp
         self._payments = payments or FakePaymentProvider()
 
-    async def check_phone_registered(self, phone_e164: str) -> CheckPhoneResponse:
-        row = (
+    async def _shop_by_phone(self, phone_e164: str) -> ShopRow | None:
+        return (
             await self._session.execute(select(ShopRow).where(ShopRow.phone_e164 == phone_e164))
         ).scalar_one_or_none()
+
+    async def check_phone_registered(self, phone_e164: str) -> CheckPhoneResponse:
+        row = await self._shop_by_phone(phone_e164)
         if row is None:
             return CheckPhoneResponse(registered=False)
         product_count = (
@@ -72,18 +78,53 @@ class PayoutService:
         )
 
     async def send_otp(
-        self, phone_e164: str, channel: str, *, ip: str | None = None
+        self,
+        phone_e164: str,
+        channel: str,
+        *,
+        ip: str | None = None,
+        purpose: str = "signup",
     ) -> SendOtpResult:
         registered = await self.check_phone_registered(phone_e164)
         return await self._otp.send(
             phone_e164,
             channel,  # type: ignore[arg-type]
             ip=ip,
-            phone_already_registered=registered.registered,
+            purpose=purpose,  # type: ignore[arg-type]
+            phone_registered=registered.registered,
         )
 
     async def verify_otp(self, phone_e164: str, code: str) -> VerifyOtpResult:
         return await self._otp.verify(phone_e164, code)
+
+    async def sign_in(self, phone_e164: str, code: str) -> SignInResult:
+        """Returning-seller sign-in: phone + OTP -> resume the existing shop
+        session, minted exactly like create_account's (same cookie/header
+        shape). Composition over OtpService.verify_otp and the same
+        phone->shop lookup check_phone_registered already uses — not a new
+        identity mechanism."""
+        verify = await self._otp.verify(phone_e164, code)
+        if not verify.ok:
+            return SignInFail(
+                code=verify.code,
+                attemptsRemaining=verify.attemptsRemaining,
+                lockoutUntil=verify.lockoutUntil,
+            )
+
+        shop = await self._shop_by_phone(phone_e164)
+        if shop is None:
+            return SignInFail(code="not_found", message="No shop found for this phone number")
+
+        raw_session = mint_session_token()
+        session_row = ShopSessionRow(
+            id=new_id(),
+            shop_id=shop.id,
+            token_hash=hash_token(raw_session),
+            expires_at=datetime.now(timezone.utc) + timedelta(days=30),
+        )
+        self._session.add(session_row)
+        await self._session.flush()
+        return SignInOk(shopSlug=shop.slug, accountId=shop.id, sessionToken=raw_session)
 
     async def name_enquiry(self, input_data: NameEnquiryInput) -> HolderInfo:
         return await self._payments.name_enquiry(input_data)

@@ -84,6 +84,39 @@ class AccountFail(BaseModel):
 AccountResult = Annotated[AccountOk | AccountFail, Field(discriminator="ok")]
 
 
+class SignInRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    phoneE164: str
+    code: str
+
+
+class SignInOk(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[True] = True
+    shopSlug: str
+    accountId: str
+    sessionToken: str
+
+
+class SignInFail(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ok: Literal[False] = False
+    # Same codes as VerifyOtpFail — a sign-in failure is an OTP-verify
+    # failure in every case except the (rare, race-only) one where the
+    # phone's shop disappeared between the "already registered" check and
+    # this call.
+    code: Literal["invalid", "locked", "expired", "rate_limited", "not_found"]
+    message: str | None = None
+    attemptsRemaining: int | None = None
+    lockoutUntil: str | None = None
+
+
+SignInResult = Annotated[SignInOk | SignInFail, Field(discriminator="ok")]
+
+
 class CheckPhoneResponse(BaseModel):
     """What the "this number already has a shop" screen is allowed to claim.
 
@@ -104,7 +137,7 @@ class SendOtpOk(BaseModel):
 
 class SendOtpFail(BaseModel):
     ok: Literal[False] = False
-    code: Literal["rate_limited", "in_use", "unsupported", "error"]
+    code: Literal["rate_limited", "in_use", "unsupported", "error", "not_found"]
     message: str | None = None
 
 
@@ -128,6 +161,11 @@ VerifyOtpResult = Annotated[VerifyOtpOk | VerifyOtpFail, Field(discriminator="ok
 class SendOtpRequest(BaseModel):
     phoneE164: str
     channel: Literal["sms", "voice"] = "sms"
+    # "signup" (default) refuses to send to an already-registered phone —
+    # that number already has a shop, so /account is the wrong next step.
+    # "signin" is the inverse: it exists to send *to* an already-registered
+    # phone, and refuses one with no shop instead.
+    purpose: Literal["signup", "signin"] = "signup"
 
 
 class VerifyOtpRequest(BaseModel):

@@ -4,6 +4,7 @@ from pydantic import TypeAdapter
 from app.api.deps import AppSettings, DbSession, DraftToken
 from app.core.errors import UnauthorizedError
 from app.core.security import hash_token
+from app.core.settings import Settings
 from app.models.draft import DraftRow
 from app.otp.fallback import FallbackOtpProvider
 from app.otp.providers.africas_talking import AfricasTalkingOtpProvider
@@ -19,6 +20,9 @@ from app.schemas.payout import (
     NameEnquiryInput,
     SendOtpRequest,
     SendOtpResult,
+    SignInOk,
+    SignInRequest,
+    SignInResult,
     VerifyOtpRequest,
     VerifyOtpResult,
 )
@@ -29,6 +33,20 @@ router = APIRouter(prefix="/v1/payout", tags=["payout"])
 _account_adapter: TypeAdapter[AccountResult] = TypeAdapter(AccountResult)
 _send_adapter: TypeAdapter[SendOtpResult] = TypeAdapter(SendOtpResult)
 _verify_adapter: TypeAdapter[VerifyOtpResult] = TypeAdapter(VerifyOtpResult)
+_signin_adapter: TypeAdapter[SignInResult] = TypeAdapter(SignInResult)
+
+
+def _set_shop_session_cookie(response: Response, settings: Settings, token: str) -> None:
+    response.set_cookie(
+        key="solai_shop_session",
+        value=token,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        max_age=60 * 60 * 24 * 30,
+        secure=settings.is_production,
+    )
+    response.headers["X-Solai-Shop-Session"] = token
 
 
 def _otp_service(request: Request, settings: AppSettings) -> OtpService:
@@ -68,7 +86,7 @@ async def send_otp(
 ) -> SendOtpResult:
     ip = request.client.host if request.client else None
     result = await _payout_service(session, request, settings).send_otp(
-        body.phoneE164, body.channel, ip=ip
+        body.phoneE164, body.channel, ip=ip, purpose=body.purpose
     )
     return _send_adapter.validate_python(result.model_dump())
 
@@ -112,14 +130,19 @@ async def create_account(
 
     result = await _payout_service(session, request, settings).create_account(body)
     if isinstance(result, AccountOk) and result.sessionToken:
-        response.set_cookie(
-            key="solai_shop_session",
-            value=result.sessionToken,
-            httponly=True,
-            samesite="lax",
-            path="/",
-            max_age=60 * 60 * 24 * 30,
-            secure=settings.is_production,
-        )
-        response.headers["X-Solai-Shop-Session"] = result.sessionToken
+        _set_shop_session_cookie(response, settings, result.sessionToken)
     return _account_adapter.validate_python(result.model_dump(mode="json"))
+
+
+@router.post("/session")
+async def create_session(
+    body: SignInRequest,
+    response: Response,
+    session: DbSession,
+    request: Request,
+    settings: AppSettings,
+) -> SignInResult:
+    result = await _payout_service(session, request, settings).sign_in(body.phoneE164, body.code)
+    if isinstance(result, SignInOk):
+        _set_shop_session_cookie(response, settings, result.sessionToken)
+    return _signin_adapter.validate_python(result.model_dump(mode="json"))
