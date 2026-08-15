@@ -136,7 +136,18 @@ class DashboardService:
             await self._session.execute(
                 select(OrderRow).where(
                     OrderRow.shop_id == self._shop_id,
-                    OrderRow.seller_status.in_(["held", "transit"]),
+                    # "problem" covers two different situations sharing one
+                    # status value: a genuine open dispute (internal_status
+                    # "disputed"/"problem_reported" — money is still sitting
+                    # there, unresolved) and a cancelled/refunded order
+                    # (internal_status "refunded" — money actually left).
+                    # Excluding refunded orders here is what keeps "money
+                    # stays held until a person reads this" true on the
+                    # dashboard too, not just in the buyer-facing copy —
+                    # without it, opening a dispute made the held balance
+                    # silently drop to zero as if the money had vanished.
+                    OrderRow.seller_status.in_(["held", "transit", "problem"]),
+                    OrderRow.internal_status != "refunded",
                 )
             )
         ).scalars().all()

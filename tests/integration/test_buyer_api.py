@@ -261,6 +261,10 @@ async def test_buyer_dispute_cancel_restock_webhook(client: AsyncClient) -> None
     )
     order_id = placed.json()["orderId"]
 
+    before_money = await client.get(
+        "/v1/dashboard/money", headers={"X-Solai-Shop-Session": ctx["shop_session"]}
+    )
+
     problem = await client.post(
         "/v1/buyer/orders/report-problem",
         json={"orderId": order_id, "reason": "damaged"},
@@ -274,6 +278,19 @@ async def test_buyer_dispute_cancel_restock_webhook(client: AsyncClient) -> None
         json={"detail": "Corner cracked"},
     )
     assert detail.json()["ok"] is True
+
+    # report-problem is a real mutation (order moves to "problem"/"disputed")
+    # but must not touch money — it stays held until a person reads it.
+    after_money = await client.get(
+        "/v1/dashboard/money", headers={"X-Solai-Shop-Session": ctx["shop_session"]}
+    )
+    assert after_money.json()["heldBalance"] == before_money.json()["heldBalance"]
+    assert after_money.json()["payouts"] == before_money.json()["payouts"]
+    dash_order = await client.get(
+        "/v1/dashboard/orders",
+        headers={"X-Solai-Shop-Session": ctx["shop_session"]},
+    )
+    assert dash_order.json()["counts"]["problem"] >= 1
 
     # Restock so a second COD can be placed, then cancel it
     dash_product = await client.get(
@@ -317,9 +334,25 @@ async def test_buyer_dispute_cancel_restock_webhook(client: AsyncClient) -> None
         },
     )
     oid2 = placed2.json()["orderId"]
+    order2_total = (await client.get(f"/v1/buyer/orders/{oid2}")).json()["total"]["amountMinor"]
+
+    before_cancel_money = await client.get(
+        "/v1/dashboard/money", headers={"X-Solai-Shop-Session": ctx["shop_session"]}
+    )
     cancel = await client.post(f"/v1/buyer/orders/{oid2}/cancel")
     assert cancel.json()["ok"] is True
     assert (await client.get(f"/v1/buyer/orders/{oid2}")).json()["status"] == "refunded"
+
+    # A cancelled/refunded order must drop out of heldBalance (the money
+    # actually left) — unlike the disputed order above, which stays counted.
+    after_cancel_money = await client.get(
+        "/v1/dashboard/money", headers={"X-Solai-Shop-Session": ctx["shop_session"]}
+    )
+    dropped = (
+        before_cancel_money.json()["heldBalance"]["amountMinor"]
+        - after_cancel_money.json()["heldBalance"]["amountMinor"]
+    )
+    assert dropped == order2_total
 
     restock = await client.post(
         "/v1/buyer/notify-restock",
@@ -371,6 +404,37 @@ async def _set_stock(client: AsyncClient, shop_headers: dict, product_id: str, s
         },
     )
     assert updated.json().get("ok") is True, updated.text
+
+
+@pytest.mark.asyncio
+async def test_oos_and_gone_states_against_real_data(client: AsyncClient) -> None:
+    """The frontend's demo routes (`/amara/p/p2` OOS, `/amara/p/missing`
+    gone) only exercise the mock adapter. Confirms the real equivalents —
+    stock driven to 0 via the dashboard, and a genuinely deleted product —
+    produce the same discriminated states against the live backend."""
+    ctx = await _published_shop(client)
+    slug = ctx["slug"]
+    product_id = ctx["product_id"]
+    shop_headers = {"X-Solai-Shop-Session": ctx["shop_session"]}
+
+    await _set_stock(client, shop_headers, product_id, 0)
+    oos = await client.get(f"/v1/buyer/shops/{slug}/products/{product_id}/or-gone")
+    assert oos.status_code == 200, oos.text
+    oos_body = oos.json()
+    assert oos_body["kind"] == "product", oos_body
+    assert oos_body["page"]["product"]["status"] == "oos", oos_body
+
+    deleted = await client.delete(
+        f"/v1/dashboard/products/{product_id}", headers=shop_headers
+    )
+    assert deleted.status_code == 200, deleted.text
+    gone = await client.get(f"/v1/buyer/shops/{slug}/products/{product_id}/or-gone")
+    assert gone.status_code == 200, gone.text
+    assert gone.json()["kind"] == "gone", gone.json()
+
+    missing = await client.get(f"/v1/buyer/shops/{slug}/products/does-not-exist/or-gone")
+    assert missing.status_code == 200, missing.text
+    assert missing.json()["kind"] == "gone", missing.json()
 
 
 @pytest.mark.asyncio
