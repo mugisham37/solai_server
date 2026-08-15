@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from redis.asyncio import Redis
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import new_id
@@ -466,16 +467,6 @@ class DashboardService:
         row.settled_seconds = settled
         row.released_at = datetime.now(timezone.utc)
 
-        await append_ledger(
-            self._session,
-            shop_id=self._shop_id,
-            entry_type="sale_released",
-            amount_minor=net,
-            currency=row.currency,
-            order_id=row.id,
-            idempotency_key=f"release:{row.id}",
-            reference="seller_delivery_code",
-        )
         payout = PayoutRow(
             id=f"PO-{new_id()[:8].upper()}",
             shop_id=self._shop_id,
@@ -484,18 +475,55 @@ class DashboardService:
             currency=row.currency,
             settled_seconds=settled,
         )
-        self._session.add(payout)
-        self._session.add(
-            OrderEventRow(
-                id=new_id(),
-                order_id=row.id,
+
+        async def _already_released() -> ReleaseOrderResult:
+            # A concurrent release (or confirm_received) already recorded the
+            # ledger entry/payout for this order — return that as success
+            # rather than duplicating it or surfacing a 500 to this caller.
+            fresh = await self._session.get(OrderRow, order_id)
+            assert fresh is not None
+            payouts = await self.get_payouts()
+            existing_payout = next((p for p in payouts if p.orderId == order_id), None)
+            if existing_payout is None:
+                return ReleaseOrderFail(error="not_releasable")
+            return ReleaseOrderOk(order=self._order_to_dashboard(fresh), payout=existing_payout)
+
+        try:
+            _, created = await append_ledger(
+                self._session,
                 shop_id=self._shop_id,
-                event_type="released",
-                actor="seller",
-                payload={"method": "delivery_code", "ip": ip},
+                entry_type="sale_released",
+                amount_minor=net,
+                currency=row.currency,
+                order_id=row.id,
+                idempotency_key=f"release:{row.id}",
+                reference="seller_delivery_code",
             )
-        )
-        await self._session.flush()
+            if not created:
+                # append_ledger's own idempotency check found the winner's
+                # entry already committed — no IntegrityError to catch here,
+                # so this must be handled explicitly rather than falling
+                # through to unconditionally add a second payout below.
+                await self._session.rollback()
+                return await _already_released()
+            self._session.add(payout)
+            self._session.add(
+                OrderEventRow(
+                    id=new_id(),
+                    order_id=row.id,
+                    shop_id=self._shop_id,
+                    event_type="released",
+                    actor="seller",
+                    payload={"method": "delivery_code", "ip": ip},
+                )
+            )
+            await self._session.flush()
+        except IntegrityError:
+            # The rarer true race: both readers passed append_ledger's
+            # existing-check before either committed, and this one lost the
+            # simultaneous INSERT on the unique idempotency_key.
+            await self._session.rollback()
+            return await _already_released()
         return ReleaseOrderOk(
             order=self._order_to_dashboard(row),
             payout=DashboardPayout(

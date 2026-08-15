@@ -19,14 +19,20 @@ async def append_ledger(
     idempotency_key: str,
     order_id: str | None = None,
     reference: str | None = None,
-) -> LedgerEntryRow:
+) -> tuple[LedgerEntryRow, bool]:
+    """Returns (entry, created) — `created=False` means a call with this
+    idempotency_key already landed (possibly just now, in a concurrent
+    request that's since committed). Callers that also create a side-effect
+    row alongside the ledger entry (e.g. a PayoutRow) must check `created`
+    and skip that side effect when it's False, or they'll duplicate it even
+    though this function itself never raised."""
     existing = (
         await session.execute(
             select(LedgerEntryRow).where(LedgerEntryRow.idempotency_key == idempotency_key)
         )
     ).scalar_one_or_none()
     if existing is not None:
-        return existing
+        return existing, False
 
     row = LedgerEntryRow(
         id=new_id(),
@@ -40,7 +46,7 @@ async def append_ledger(
     )
     session.add(row)
     await session.flush()
-    return row
+    return row, True
 
 
 async def sum_ledger(

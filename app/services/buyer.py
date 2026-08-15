@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import secrets
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,7 @@ from typing import Any
 
 from redis.asyncio import Redis
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import new_id
@@ -58,6 +60,10 @@ RESERVE_KEY = "buyer:reserve:{id}"
 MOMO_KEY = "buyer:momo:{id}"
 MOMO_BY_REF_KEY = "buyer:momo_ref:{ref}"
 MOMO_RL_KEY = "buyer:momo_rl:{id}"
+RESERVE_LOCK_KEY = "buyer:reserve-lock:{product_id}"
+RESERVE_LOCK_TTL_SECONDS = 5
+RESERVE_LOCK_MAX_WAIT_SECONDS = 2.0
+RESERVE_LOCK_RETRY_SECONDS = 0.05
 
 PROBLEM_COPY = {
     "neverArrived": "Never arrived",
@@ -353,24 +359,79 @@ class BuyerService:
                 await self._redis.delete(MOMO_BY_REF_KEY.format(ref=ref))
             await self._redis.delete(MOMO_KEY.format(id=session_id))
 
+    async def _acquire_reserve_lock(self, product_id: str) -> str | None:
+        """Best-effort short-lived distributed lock serializing reservation
+        checks for one product. Without this, `_reserved_qty` (a scan-and-sum
+        over individual session keys) plus a later `SET` is a classic
+        check-then-act race: two concurrent callers can both read "0 reserved
+        so far" before either has written its own key, and both reserve the
+        same last unit. Fails closed (returns None) if the lock can't be
+        acquired in time, rather than risk an unguarded reservation."""
+        token = new_id()
+        lock_key = RESERVE_LOCK_KEY.format(product_id=product_id)
+        waited = 0.0
+        while waited < RESERVE_LOCK_MAX_WAIT_SECONDS:
+            if await self._redis.set(lock_key, token, nx=True, ex=RESERVE_LOCK_TTL_SECONDS):
+                return token
+            await asyncio.sleep(RESERVE_LOCK_RETRY_SECONDS)
+            waited += RESERVE_LOCK_RETRY_SECONDS
+        return None
+
+    async def _release_reserve_lock(self, product_id: str, token: str) -> None:
+        lock_key = RESERVE_LOCK_KEY.format(product_id=product_id)
+        # Only release if we still hold it — the TTL is the backstop if a
+        # process dies mid-critical-section, so don't clear someone else's
+        # lock acquired after ours expired.
+        if await self._redis.get(lock_key) == token:
+            await self._redis.delete(lock_key)
+
+    async def _fresh_stock(self, product_id: str) -> tuple[int, str] | None:
+        """Re-reads stock/status straight from the DB, bypassing this
+        session's identity map. `product.stock` on the `BuyerProduct` passed
+        into `_soft_reserve` is a snapshot taken once at the very start of
+        the request — by the time a concurrent winner has committed its
+        decrement and released its reservation, that snapshot is stale, and
+        no amount of locking around the *reservation* check alone fixes that
+        (the lock only serializes readers of the same stale number). This
+        must be called while holding the reservation lock so the read is
+        ordered against the winner's commit-then-release sequence."""
+        row = await self._session.get(ProductRow, product_id, populate_existing=True)
+        if row is None:
+            return None
+        draft = draft_from_payload(row.payload)
+        return draft.stock, row.status
+
     async def _soft_reserve(self, session: BuyerCheckoutSession, product: BuyerProduct) -> bool:
         if not _is_purchasable(product):
             return False
-        available = await self._available_stock(product, session.id)
-        if session.qty > available:
+        token = await self._acquire_reserve_lock(product.id)
+        if token is None:
             return False
-        await self._redis.set(
-            RESERVE_KEY.format(id=session.id),
-            json.dumps(
-                {
-                    "sessionId": session.id,
-                    "productId": product.id,
-                    "qty": session.qty,
-                }
-            ),
-            ex=MOMO_TIMEOUT_SECONDS + 5,
-        )
-        return True
+        try:
+            fresh = await self._fresh_stock(product.id)
+            if fresh is None:
+                return False
+            stock, status = fresh
+            if status != "live" or stock <= 0:
+                return False
+            reserved = await self._reserved_qty(product.id, session.id)
+            available = max(0, stock - reserved)
+            if session.qty > available:
+                return False
+            await self._redis.set(
+                RESERVE_KEY.format(id=session.id),
+                json.dumps(
+                    {
+                        "sessionId": session.id,
+                        "productId": product.id,
+                        "qty": session.qty,
+                    }
+                ),
+                ex=MOMO_TIMEOUT_SECONDS + 5,
+            )
+            return True
+        finally:
+            await self._release_reserve_lock(product.id, token)
 
     async def create_checkout_session(
         self, input_data: CreateCheckoutSessionInput
@@ -749,6 +810,11 @@ class BuyerService:
             return PlaceOrderFail(reason="invalid")
 
         await self._commit_stock(product.id, session.qty)
+        # Commit before releasing the reservation: get_db_session only
+        # commits at request teardown, so a concurrent request's read of
+        # this product's stock wouldn't see the decrement yet. Releasing the
+        # reservation first would leave a window with neither guard active.
+        await self._session.commit()
         await self._release_reservation(session.id)
         await self._redis.delete(CHECKOUT_KEY.format(id=session.id))
         return PlaceOrderOk(orderId=order.id, orderPath=f"/order/{order.id}")
@@ -767,16 +833,28 @@ class BuyerService:
         session, product, shop = resolved
         if not _is_purchasable(product):
             return PlaceOrderFail(reason="oos")
-        if session.qty > await self._available_stock(product):
-            return PlaceOrderFail(reason="oos")
+
+        # Unlike confirm_payment (MoMo), this path had no reservation step at
+        # all — two concurrent COD requests on the last unit could both pass
+        # a plain `qty > available_stock` check and both create a held order,
+        # overselling by one. Soft-reserve first, same as the MoMo path.
+        reserved = await self._redis.exists(RESERVE_KEY.format(id=session.id))
+        if not reserved:
+            if not await self._soft_reserve(session, product):
+                return PlaceOrderFail(reason="oos")
 
         order = await self._create_held_order(
             shop=shop, product=product, session=session, input_data=input_data
         )
         if order is None:
+            await self._release_reservation(session.id)
             return PlaceOrderFail(reason="invalid")
 
         await self._commit_stock(product.id, session.qty)
+        # Same ordering fix as confirm_payment — commit before releasing the
+        # reservation, or a concurrent request racing this one can see stale
+        # (pre-decrement) stock in the same gap.
+        await self._session.commit()
         await self._release_reservation(session.id)
         await self._redis.delete(CHECKOUT_KEY.format(id=session.id))
         return PlaceOrderOk(orderId=order.id, orderPath=f"/order/{order.id}")
@@ -896,37 +974,50 @@ class BuyerService:
         payload["events"] = events
         row.buyer_payload = payload
 
-        await append_ledger(
-            self._session,
-            shop_id=row.shop_id,
-            entry_type="sale_released",
-            amount_minor=net,
-            currency=row.currency,
-            order_id=row.id,
-            idempotency_key=f"release:{row.id}",
-            reference="buyer_confirm",
-        )
-        self._session.add(
-            PayoutRow(
-                id=f"PO-{new_id()[:8].upper()}",
+        try:
+            _, created = await append_ledger(
+                self._session,
                 shop_id=row.shop_id,
-                order_id=row.id,
+                entry_type="sale_released",
                 amount_minor=net,
                 currency=row.currency,
-                settled_seconds=settled,
-            )
-        )
-        self._session.add(
-            OrderEventRow(
-                id=new_id(),
                 order_id=row.id,
-                shop_id=row.shop_id,
-                event_type="released",
-                actor="buyer",
-                payload={"method": "confirm_received"},
+                idempotency_key=f"release:{row.id}",
+                reference="buyer_confirm",
             )
-        )
-        await self._session.flush()
+            if not created:
+                # append_ledger's own idempotency check found the winner's
+                # entry already committed (no IntegrityError to catch) — a
+                # concurrent seller-side release or another confirm-received
+                # retry already released this order's money.
+                await self._session.rollback()
+                return {"ok": True}
+            self._session.add(
+                PayoutRow(
+                    id=f"PO-{new_id()[:8].upper()}",
+                    shop_id=row.shop_id,
+                    order_id=row.id,
+                    amount_minor=net,
+                    currency=row.currency,
+                    settled_seconds=settled,
+                )
+            )
+            self._session.add(
+                OrderEventRow(
+                    id=new_id(),
+                    order_id=row.id,
+                    shop_id=row.shop_id,
+                    event_type="released",
+                    actor="buyer",
+                    payload={"method": "confirm_received"},
+                )
+            )
+            await self._session.flush()
+        except IntegrityError:
+            # The rarer true race: both readers passed append_ledger's
+            # existing-check before either committed, and this one lost the
+            # simultaneous INSERT on the unique idempotency_key.
+            await self._session.rollback()
         return {"ok": True}
 
     async def report_problem(self, input_data: ReportBuyerProblemInput) -> dict[str, Any]:

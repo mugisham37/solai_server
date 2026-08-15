@@ -353,3 +353,124 @@ async def test_buyer_dispute_cancel_restock_webhook(client: AsyncClient) -> None
     )
     assert ok.status_code == 200
     assert ok.json()["ok"] is True
+
+
+async def _set_stock(client: AsyncClient, shop_headers: dict, product_id: str, stock: int) -> None:
+    current = await client.get(f"/v1/dashboard/products/{product_id}", headers=shop_headers)
+    p = current.json()
+    updated = await client.put(
+        "/v1/dashboard/products",
+        headers=shop_headers,
+        json={
+            "id": product_id,
+            "name": p["name"] or "Race item",
+            "priceMinor": p["price"]["amountMinor"],
+            "stock": stock,
+            "description": p.get("description") or "",
+            "onSale": True,
+        },
+    )
+    assert updated.json().get("ok") is True, updated.text
+
+
+@pytest.mark.asyncio
+async def test_concurrent_cod_orders_cannot_oversell_last_unit(client: AsyncClient) -> None:
+    """place_cod_order previously had no reservation step at all (unlike the
+    MoMo path, which soft-reserves in Redis before creating the order) — two
+    concurrent COD placements against the last unit of stock could both pass
+    the `qty > available_stock` check and both create a held order. Confirms
+    exactly one of two simultaneous placements wins."""
+    ctx = await _published_shop(client)
+    slug = ctx["slug"]
+    product_id = ctx["product_id"]
+    shop_headers = {"X-Solai-Shop-Session": ctx["shop_session"]}
+
+    await _set_stock(client, shop_headers, product_id, 1)
+
+    product = await client.get(f"/v1/buyer/shops/{slug}/products/{product_id}")
+    variant = product.json()["product"]["variants"][0]
+
+    session_ids = []
+    for _ in range(2):
+        checkout = await client.post(
+            "/v1/buyer/checkout-sessions",
+            json={
+                "slug": slug,
+                "productId": product_id,
+                "variant": variant,
+                "qty": 1,
+                "areaId": "kimironko",
+            },
+        )
+        assert checkout.json()["ok"] is True, checkout.text
+        session_ids.append(checkout.json()["sessionId"])
+
+    results = await asyncio.gather(
+        *(
+            client.post("/v1/buyer/orders/cod", json=_place_input(sid, method="cod"))
+            for sid in session_ids
+        )
+    )
+    outcomes = [r.json() for r in results]
+    successes = [o for o in outcomes if o.get("ok") is True]
+    failures = [o for o in outcomes if o.get("ok") is False]
+    assert len(successes) == 1, outcomes
+    assert len(failures) == 1, outcomes
+    assert failures[0]["reason"] == "oos", outcomes
+
+
+@pytest.mark.asyncio
+async def test_concurrent_release_and_confirm_received_do_not_double_credit(
+    client: AsyncClient,
+) -> None:
+    """The seller's delivery-code release and the buyer's self-confirm both
+    land on the same 'released' state with no row lock — only a ledger unique
+    constraint stops a double-credit. Confirms both requests come back
+    success-shaped (no unhandled 500 for the race's loser) and exactly one
+    payout is recorded."""
+    ctx = await _published_shop(client)
+    slug = ctx["slug"]
+    product_id = ctx["product_id"]
+    shop_headers = {"X-Solai-Shop-Session": ctx["shop_session"]}
+
+    product = await client.get(f"/v1/buyer/shops/{slug}/products/{product_id}")
+    variant = product.json()["product"]["variants"][0]
+    checkout = await client.post(
+        "/v1/buyer/checkout-sessions",
+        json={
+            "slug": slug,
+            "productId": product_id,
+            "variant": variant,
+            "qty": 1,
+            "areaId": "kimironko",
+        },
+    )
+    session_id = checkout.json()["sessionId"]
+    placed = await client.post(
+        "/v1/buyer/orders/cod", json=_place_input(session_id, method="cod")
+    )
+    assert placed.json()["ok"] is True, placed.text
+    order_id = placed.json()["orderId"]
+
+    order = await client.get(f"/v1/buyer/orders/{order_id}")
+    delivery_code = order.json()["deliveryCode"]
+
+    seller_release = client.post(
+        f"/v1/dashboard/orders/{order_id}/release",
+        headers=shop_headers,
+        json={"code": delivery_code},
+    )
+    buyer_confirm = client.post(
+        "/v1/buyer/orders/confirm-received",
+        json={"orderId": order_id, "phoneLast4": "2771"},
+    )
+    seller_result, buyer_result = await asyncio.gather(seller_release, buyer_confirm)
+
+    assert seller_result.status_code == 200, seller_result.text
+    assert buyer_result.status_code == 200, buyer_result.text
+    assert seller_result.json()["ok"] is True, seller_result.text
+    assert buyer_result.json()["ok"] is True, buyer_result.text
+
+    dash = await client.get("/v1/dashboard/money", headers=shop_headers)
+    payouts = [p for p in dash.json()["payouts"] if p["orderId"] == order_id]
+    assert len(payouts) == 1, payouts
