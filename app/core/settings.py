@@ -61,25 +61,62 @@ class Settings(BaseSettings):
     # Gemini — vision extraction (primary) + scene image generation (primary).
     # Model IDs move fast; re-verify current GA names before deploy (see Gemini
     # release notes) rather than trusting these defaults blindly.
+    #
+    # Currency check 2026-08-15 (Phase 4 of SOLAI_INTEGRATION_BUILD_PROMPT.md):
+    # gemini-3.5-flash was one generation behind — gemini-3.7-flash reached GA
+    # 2026-08-13, still priced within the original ~$0.20-0.30/generation-run
+    # budget ($0.75/$3.75 per M tokens through end of 2026). gemini-3.1-flash-
+    # image-preview transitioned preview -> GA under the plain (no "-preview")
+    # name in mid-2026 — same model, just the correct non-preview id; not a
+    # capability change. Re-verify both again before the actual live-mode
+    # flip, not just at this prep stage — this space moves in weeks.
     gemini_api_key: str = ""
     gemini_base_url: str = "https://generativelanguage.googleapis.com"
-    gemini_vision_model: str = "gemini-3.5-flash"
-    gemini_image_model: str = "gemini-3.1-flash-image-preview"
+    gemini_vision_model: str = "gemini-3.7-flash"
+    gemini_image_model: str = "gemini-3.1-flash-image"
+    # Embedding models are versioned checkpoints, not swapped opportunistically
+    # like a chat model — bumping this invalidates every existing pgvector
+    # price-comparison embedding, so it needs a deliberate re-embed migration,
+    # not a currency-check bump. Left as-is this round.
     gemini_embedding_model: str = "gemini-embedding-001"
 
-    # OpenAI — vision extraction fallback + general moderation (omni-moderation).
+    # OpenAI — vision extraction fallback + copywriting/price-explanation
+    # fallback + general moderation (omni-moderation).
+    #
+    # Currency check 2026-08-15: gpt-5.5 was superseded by the GPT-5.6 family
+    # (three durable capability tiers — sol/terra/luna — not one model; the
+    # bare "gpt-5.6" alias silently routes to sol, the flagship, so it must
+    # not be used here). This setting only ever backs a *fallback* path
+    # (Gemini/Claude are primary for every capability that uses it), so
+    # terra — "competitive with predecessor GPT-5.5 while being half the
+    # cost" per OpenAI's own positioning — is the closest match to gpt-5.5's
+    # original role, not sol (unnecessary cost for a fallback) or luna
+    # (risks structured-output reliability on vision extraction specifically).
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
-    openai_vision_model: str = "gpt-5.5"
+    openai_vision_model: str = "gpt-5.6-terra"
     openai_moderation_model: str = "omni-moderation-latest"
 
     # Anthropic — English copywriting (primary) + price-explanation phrasing.
+    # Currency check 2026-08-15: Claude Opus 5 is now the newer flagship
+    # (2026-07-24), but claude-sonnet-5 is still current/GA, not deprecated,
+    # and remains the better fit for a repeated, per-listing copywriting call
+    # — cost-predictable at high volume, and this task doesn't need Opus-tier
+    # reasoning. No change from the prior round's finding.
     anthropic_api_key: str = ""
     anthropic_base_url: str = "https://api.anthropic.com/v1"
     anthropic_model: str = "claude-sonnet-5"
 
     # Flux Kontext (Black Forest Labs) — scene generation fallback, different
     # vendor from Gemini deliberately, for infra diversity on the core loop.
+    # Currency check 2026-08-15: not deprecated — Black Forest Labs' newer
+    # FLUX.2 unified create+edit line is now the *flagship* recommendation
+    # for image editing, but flux-kontext-pro remains actively available and
+    # positioned as a solid, faster option for exactly this use case
+    # (straightforward instruction-driven edits of one source photo).
+    # Evaluating FLUX.2's edit mode is a real follow-up — different API
+    # shape and pricing structure to verify, not a same-day model-id swap —
+    # not done as part of this currency check.
     flux_api_key: str = ""
     flux_base_url: str = "https://api.bfl.ai/v1"
     flux_model: str = "flux-kontext-pro"

@@ -18,12 +18,22 @@ SERVER_SCHEMAS = ROOT / "solai_server" / "app" / "schemas"
 
 # Frontend type file → backend schema module stem
 # Note: the frontend's publish-flow types live in live.ts, not publish.ts.
+#
+# generation.ts and share.ts were uncovered until Phase 4 of
+# SOLAI_INTEGRATION_BUILD_PROMPT.md (2026-08) — this now covers all 7
+# domains. Superseded once the Phase 5 openapi-typescript/openapi-fetch
+# generated client lands (100% schema coverage by construction rather than
+# this heuristic); keep both running side by side until Phase 5 is
+# actually merged, then retire this script rather than maintaining two
+# drift-detection mechanisms.
 PAIRS = {
     "buyer.ts": "buyer",
     "dashboard.ts": "dashboard",
     "payout.ts": "payout",
     "build.ts": "draft",
     "live.ts": "publish",
+    "generation.ts": "generation",
+    "share.ts": "share",
 }
 
 
