@@ -134,7 +134,9 @@ def _clamp_qty(qty: int, stock: int) -> int:
 
 
 def _is_purchasable(product: BuyerProduct) -> bool:
-    return product.status == "live" and product.stock > 0
+    # assumed default — confirm before public launch (§10: description-only
+    # listings block checkout until a real photo exists).
+    return product.status == "live" and product.stock > 0 and product.hasOriginalPhoto
 
 
 def _order_net(order: OrderRow) -> int:
@@ -158,6 +160,9 @@ class BuyerService:
         self._disbursement = disbursement_minor
 
     async def _resolve_shop(self, slug: str) -> ShopRow | None:
+        # assumed default — confirm before public launch (§10: old slugs
+        # redirect forever, never expire). slug_history rows are never
+        # pruned, so a renamed shop's old link keeps resolving indefinitely.
         cleaned = slug.strip().lower()
         if not cleaned:
             return None
@@ -243,6 +248,12 @@ class BuyerService:
             variants=variants,
             images=images,
             shortLabel=short[:4],
+            # A description-only draft's `original` is never null — it keeps
+            # the skeleton's `data:image/svg` placeholder instead (see
+            # GenerationOrchestrator._assemble_draft) — so a real photo is
+            # detected by URL shape, the same check that decides whether to
+            # overwrite it in the first place.
+            hasOriginalPhoto=not draft.images.original.url.startswith("data:image/svg"),
         )
 
     def _catalogue(self, products: list[BuyerProduct]) -> list[BuyerCatalogueItem]:
@@ -260,10 +271,10 @@ class BuyerService:
 
     async def _products_for_shop(self, shop: ShopRow) -> list[BuyerProduct]:
         rows = (
-            await self._session.execute(
-                select(ProductRow).where(ProductRow.shop_id == shop.id)
-            )
-        ).scalars().all()
+            (await self._session.execute(select(ProductRow).where(ProductRow.shop_id == shop.id)))
+            .scalars()
+            .all()
+        )
         return [self._draft_to_product(r, shop) for r in rows]
 
     async def get_shop_by_slug(self, slug: str) -> BuyerShopPage | None:
@@ -329,7 +340,9 @@ class BuyerService:
         return max(0, product.stock - reserved)
 
     async def _save_session(self, session: BuyerCheckoutSession) -> None:
-        ttl_s = max(1, int((session.expiresAt - int(datetime.now(timezone.utc).timestamp() * 1000)) / 1000))
+        ttl_s = max(
+            1, int((session.expiresAt - int(datetime.now(timezone.utc).timestamp() * 1000)) / 1000)
+        )
         await self._redis.set(
             CHECKOUT_KEY.format(id=session.id),
             session.model_dump_json(),
@@ -489,9 +502,7 @@ class BuyerService:
     async def get_checkout_session(self, session_id: str) -> BuyerCheckoutSession | None:
         return await self._read_session(session_id)
 
-    async def get_checkout_page(
-        self, slug: str, session_id: str
-    ) -> BuyerCheckoutPage | None:
+    async def get_checkout_page(self, slug: str, session_id: str) -> BuyerCheckoutPage | None:
         shop = await self._resolve_shop(slug)
         if shop is None:
             return None
@@ -581,9 +592,7 @@ class BuyerService:
             await self._redis.expire(key, 15 * 60)
         return count <= 8
 
-    async def start_momo_payment(
-        self, input_data: PlaceBuyerOrderInput
-    ) -> StartMomoPaymentResult:
+    async def start_momo_payment(self, input_data: PlaceBuyerOrderInput) -> StartMomoPaymentResult:
         if not await self._check_momo_rate(input_data.sessionId):
             return StartMomoFail(reason="rate_limited")
         if not self._validate_buyer_fields(input_data):
@@ -770,9 +779,7 @@ class BuyerService:
         await self._session.flush()
         return order
 
-    async def confirm_payment(
-        self, input_data: PlaceBuyerOrderInput
-    ) -> PlaceBuyerOrderResult:
+    async def confirm_payment(self, input_data: PlaceBuyerOrderInput) -> PlaceBuyerOrderResult:
         if not self._validate_buyer_fields(input_data):
             return PlaceOrderFail(reason="invalid")
         if input_data.paymentMethod == "cod":
@@ -819,9 +826,7 @@ class BuyerService:
         await self._redis.delete(CHECKOUT_KEY.format(id=session.id))
         return PlaceOrderOk(orderId=order.id, orderPath=f"/order/{order.id}")
 
-    async def place_cod_order(
-        self, input_data: PlaceBuyerOrderInput
-    ) -> PlaceBuyerOrderResult:
+    async def place_cod_order(self, input_data: PlaceBuyerOrderInput) -> PlaceBuyerOrderResult:
         if not self._validate_buyer_fields(input_data):
             return PlaceOrderFail(reason="invalid")
         if input_data.paymentMethod != "cod":

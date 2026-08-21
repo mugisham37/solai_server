@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.draft import Draft
 
 PAYOUT_TERMS_VERSION = "2026-08-01"
+# assumed default — confirm before public launch (§10: production OTP rate
+# limits — 5 verify attempts, 15-minute lockout).
 OTP_MAX_ATTEMPTS = 5
 OTP_LOCKOUT_MINUTES = 15
 OTP_RESEND_SECONDS = 30

@@ -224,6 +224,9 @@ class PayoutService:
         return ok
 
     async def _unique_slug(self, base: str) -> str:
+        # assumed default — confirm before public launch (§10: shop slug
+        # collisions resolve via numeric suffix, e.g. amara -> amara-2, never
+        # an extra seller-facing prompt).
         candidate = base
         for i in range(0, 50):
             taken = (
@@ -246,9 +249,7 @@ class PayoutService:
         # through sanitise_slug(), so a mixed-case suffix would never resolve.
         return f"{base[:20]}-{secrets.token_hex(4)}"
 
-    async def _store_idempotency(
-        self, key: str, result: AccountOk | AccountFail
-    ) -> None:
+    async def _store_idempotency(self, key: str, result: AccountOk | AccountFail) -> None:
         row = IdempotencyKeyRow(
             id=new_id(),
             key=key,

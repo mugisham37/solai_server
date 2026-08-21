@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     db_echo: bool = False
 
     draft_cookie_name: str = "solai_draft_token"
+    # assumed default — confirm before public launch (§10: anonymous draft
+    # retention). Cleanup of drafts past this age that never became a shop
+    # runs nightly via app/workers/cleanup.py's Arq cron job.
     draft_cookie_max_age_seconds: int = 60 * 60 * 24 * 30
     draft_max_images: int = 5
     draft_max_upload_bytes: int = 12 * 1024 * 1024
@@ -45,6 +48,7 @@ class Settings(BaseSettings):
     s3_region: str = "auto"
     s3_force_path_style: bool = True
 
+    # assumed default — confirm before public launch (§10: generation allowance)
     generation_allowance_per_day: int = 5
     generation_inline: bool = True
     # Every generation event is appended to a Redis list so a reconnecting
@@ -132,6 +136,9 @@ class Settings(BaseSettings):
     google_translate_base_url: str = "https://translation.googleapis.com/language/translate/v2"
 
     checkout_session_ttl_ms: int = 30 * 60 * 1000
+    # assumed default — confirm before public launch (§10: buyer soft-reserve
+    # duration). No cooldown on cancel — a released reservation is
+    # immediately re-checkoutable, by design.
     momo_timeout_seconds: int = 119
     payment_webhook_secret: str = "fake-webhook-secret"
     payment_provider_mode: str = "fake"

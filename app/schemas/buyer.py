@@ -110,6 +110,10 @@ class BuyerProduct(BaseModel):
     variants: list[str]
     images: list[BuyerProductImage]
     shortLabel: str
+    # assumed default — confirm before public launch (§10: description-only
+    # drafts may reach the draft/live/share screens, but orders stay blocked
+    # until a real seller photo exists — folded into _is_purchasable).
+    hasOriginalPhoto: bool
 
 
 class BuyerCatalogueItem(BaseModel):

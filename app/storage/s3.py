@@ -76,6 +76,20 @@ class S3StorageClient:
         )
         return self.public_url(key)
 
+    def delete_prefix(self, prefix: str) -> int:
+        """Deletes every object under `prefix` (e.g. an expired draft's
+        `drafts/{draft_id}/` uploads). Paginated + batched since a draft
+        can hold more than one photo. Returns the number of objects removed."""
+        paginator = self._client.get_paginator("list_objects_v2")
+        deleted = 0
+        for page in paginator.paginate(Bucket=self._bucket, Prefix=prefix):
+            keys = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+            if not keys:
+                continue
+            self._client.delete_objects(Bucket=self._bucket, Delete={"Objects": keys})
+            deleted += len(keys)
+        return deleted
+
 
 def draft_object_key(draft_id: str, file_name: str) -> str:
     suffix = Path(file_name).suffix.lower() or ".bin"

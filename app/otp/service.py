@@ -23,9 +23,10 @@ from app.schemas.payout import (
     VerifyOtpResult,
 )
 
-# Matches frontend lib/rate-limit.ts
-OTP_SEND_PER_PHONE = 5
-OTP_SEND_WINDOW_SECONDS = 15 * 60
+# assumed default — confirm before public launch (§10: production OTP rate
+# limits). Matches frontend lib/rate-limit.ts — keep both in sync.
+OTP_SEND_PER_PHONE = 3
+OTP_SEND_WINDOW_SECONDS = 60 * 60
 OTP_SEND_PER_IP = 20
 OTP_VERIFY_PER_PHONE = 10
 
@@ -134,7 +135,9 @@ class OtpService:
         return bool(await self._redis.exists(f"otp:verified:{phone_e164}"))
 
     async def _allow_send(self, phone: str, ip: str | None) -> bool:
-        phone_ok = await self._hit(f"otp:send:phone:{phone}", OTP_SEND_PER_PHONE, OTP_SEND_WINDOW_SECONDS)
+        phone_ok = await self._hit(
+            f"otp:send:phone:{phone}", OTP_SEND_PER_PHONE, OTP_SEND_WINDOW_SECONDS
+        )
         if not phone_ok:
             return False
         if ip:

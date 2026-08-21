@@ -49,12 +49,26 @@ async def client() -> AsyncIterator[AsyncClient]:
         await dispose_db()
 
 
-async def _published_shop(client: AsyncClient) -> dict[str, str]:
+async def _published_shop(client: AsyncClient, *, with_photo: bool = True) -> dict[str, str]:
     phone = f"+250788{secrets.randbelow(10_000_000):07d}"
     create = await client.post("/v1/draft")
     draft_id = create.json()["draftId"]
     draft_token = create.headers["X-Solai-Draft-Token"]
     headers = {"X-Solai-Draft-Token": draft_token}
+
+    # This helper never runs generation, so the skeleton draft's `original`
+    # is still the `data:image/svg` placeholder — which now makes the
+    # resulting product unpurchasable (§10: description-only listings block
+    # checkout until a real photo exists). Give it a real-looking URL so
+    # every test using this fixture still represents a normal, buyable
+    # listing unless a test deliberately wants the description-only case.
+    if with_photo:
+        current = (await client.get(f"/v1/draft/{draft_id}", headers=headers)).json()["draft"]
+        current["images"]["original"]["url"] = f"https://cdn.example.com/{draft_id}.jpg"
+        current["images"]["original"]["thumbnailUrl"] = (
+            f"https://cdn.example.com/{draft_id}-thumb.jpg"
+        )
+        await client.put(f"/v1/draft/{draft_id}", headers=headers, json={"draft": current})
 
     await client.post("/v1/payout/otp/send", json={"phoneE164": phone, "channel": "sms"})
     await client.post(
@@ -88,9 +102,7 @@ async def _published_shop(client: AsyncClient) -> dict[str, str]:
         if status["phase"] != "running":
             break
         await asyncio.sleep(0.25)
-        status = (
-            await client.get(f"/v1/publish/{draft_id}/status", headers=headers)
-        ).json()
+        status = (await client.get(f"/v1/publish/{draft_id}/status", headers=headers)).json()
     assert status["phase"] == "done", status
     slug = status["summary"]["shopSlug"]
 
@@ -172,6 +184,32 @@ async def test_buyer_shop_and_cod_order_hits_dashboard(client: AsyncClient) -> N
     ids = [r["id"] for r in dash.json()["rows"]]
     assert order_id in ids
     assert dash.json()["counts"]["held"] >= 1
+
+
+@pytest.mark.asyncio
+async def test_description_only_listing_blocks_checkout(client: AsyncClient) -> None:
+    """§10: a listing built without a real seller photo (descriptionOnly)
+    may reach the seller's draft/live/share screens, but must not accept
+    buyer orders until a real photo replaces the placeholder."""
+    ctx = await _published_shop(client, with_photo=False)
+    slug = ctx["slug"]
+    product_id = ctx["product_id"]
+
+    product = await client.get(f"/v1/buyer/shops/{slug}/products/{product_id}")
+    assert product.status_code == 200
+    assert product.json()["product"]["hasOriginalPhoto"] is False
+
+    checkout = await client.post(
+        "/v1/buyer/checkout-sessions",
+        json={
+            "slug": slug,
+            "productId": product_id,
+            "variant": product.json()["product"]["variants"][0],
+            "qty": 1,
+            "areaId": "kimironko",
+        },
+    )
+    assert checkout.json() == {"ok": False, "reason": "oos"}, checkout.text
 
 
 @pytest.mark.asyncio
@@ -368,9 +406,7 @@ async def test_buyer_dispute_cancel_restock_webhook(client: AsyncClient) -> None
 
     # Webhook signature verify
     provider = get_payment_provider()
-    body = json.dumps(
-        {"kind": "collection.succeeded", "providerRef": "fake_col_deadbeef"}
-    ).encode()
+    body = json.dumps({"kind": "collection.succeeded", "providerRef": "fake_col_deadbeef"}).encode()
     bad = await client.post(
         "/v1/webhooks/payments",
         content=body,
@@ -424,9 +460,7 @@ async def test_oos_and_gone_states_against_real_data(client: AsyncClient) -> Non
     assert oos_body["kind"] == "product", oos_body
     assert oos_body["page"]["product"]["status"] == "oos", oos_body
 
-    deleted = await client.delete(
-        f"/v1/dashboard/products/{product_id}", headers=shop_headers
-    )
+    deleted = await client.delete(f"/v1/dashboard/products/{product_id}", headers=shop_headers)
     assert deleted.status_code == 200, deleted.text
     gone = await client.get(f"/v1/buyer/shops/{slug}/products/{product_id}/or-gone")
     assert gone.status_code == 200, gone.text
@@ -510,9 +544,7 @@ async def test_concurrent_release_and_confirm_received_do_not_double_credit(
         },
     )
     session_id = checkout.json()["sessionId"]
-    placed = await client.post(
-        "/v1/buyer/orders/cod", json=_place_input(session_id, method="cod")
-    )
+    placed = await client.post("/v1/buyer/orders/cod", json=_place_input(session_id, method="cod"))
     assert placed.json()["ok"] is True, placed.text
     order_id = placed.json()["orderId"]
 
