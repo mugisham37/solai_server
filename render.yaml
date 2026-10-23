@@ -1,0 +1,86 @@
+# Render Blueprint: Dashboard -> New -> Blueprint -> pick this repo.
+# One web service runs migrations, the API and the Arq worker together
+# (PROCESS_ROLE=all). To scale them independently later, set PROCESS_ROLE=api
+# here and add a `type: worker` service with PROCESS_ROLE=worker.
+services:
+  - type: web
+    name: solai-api
+    runtime: docker
+    dockerfilePath: ./docker/Dockerfile
+    dockerContext: .
+    plan: starter
+    region: frankfurt
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PROCESS_ROLE
+        value: all
+      - key: APP_ENV
+        value: production
+      - key: APP_DEBUG
+        value: "false"
+      - key: GENERATION_INLINE
+        value: "false"
+      - key: WEB_CONCURRENCY
+        value: "2"
+      # Per gunicorn worker; keeps (workers x pool) inside the database plan's
+      # connection limit.
+      - key: DB_POOL_SIZE
+        value: "5"
+      - key: DB_MAX_OVERFLOW
+        value: "5"
+      - key: APP_SECRET_KEY
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: solai-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: solai-redis
+          property: connectionString
+      # Set these in the dashboard (sync: false = never stored in git).
+      - key: API_CORS_ORIGINS
+        sync: false
+      - key: S3_ENDPOINT_URL
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_PUBLIC_BASE_URL
+        sync: false
+      - key: AI_PROVIDER_MODE
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: FLUX_API_KEY
+        sync: false
+      - key: SENTRY_DSN
+        sync: false
+
+  - type: keyvalue
+    name: solai-redis
+    plan: starter
+    region: frankfurt
+    # Arq jobs live in Redis; never evict them under memory pressure.
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+databases:
+  - name: solai-db
+    plan: basic-256mb
+    region: frankfurt
+    databaseName: solai
+    user: solai
+    postgresMajorVersion: "16"
+    ipAllowList: []

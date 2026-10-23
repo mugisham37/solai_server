@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: solai
       POSTGRES_DB: solai
     ports:
-      - "5433:5432"
+      - "${SOLAI_PG_PORT:-5433}:5432"
     volumes:
       - solai_pg:/var/lib/postgresql/data
     healthcheck:
@@ -18,7 +18,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6380:6379"
+      - "${SOLAI_REDIS_PORT:-6380}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -32,8 +32,8 @@ services:
       MINIO_ROOT_USER: solai
       MINIO_ROOT_PASSWORD: solai_secret
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "${SOLAI_MINIO_PORT:-9000}:9000"
+      - "${SOLAI_MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - solai_minio:/data
     healthcheck:
@@ -66,6 +66,7 @@ services:
       S3_ENDPOINT_URL: http://minio:9000
       S3_PUBLIC_BASE_URL: http://localhost:9000/solai-drafts
       APP_SECRET_KEY: local-dev-secret-key-change-me
+      GENERATION_INLINE: "false"
     ports:
       - "8000:8000"
     depends_on:
@@ -81,6 +82,25 @@ services:
     command: >
       sh -c "alembic upgrade head &&
       uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://solai:solai@postgres:5432/solai
+      REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT_URL: http://minio:9000
+      S3_PUBLIC_BASE_URL: http://localhost:9000/solai-drafts
+      APP_SECRET_KEY: local-dev-secret-key-change-me
+      PROCESS_ROLE: worker
+    depends_on:
+      api:
+        condition: service_started
+    volumes:
+      - ../app:/app/app
 
 volumes:
   solai_pg:

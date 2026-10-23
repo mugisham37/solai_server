@@ -9,7 +9,19 @@ FastAPI backend for [SolAI](https://solai.shop) (Digisi Rwanda). Implements the 
 - Arq workers (generation + publish jobs)
 - Cloudflare R2 / MinIO (S3-compatible image storage)
 
-## Local development
+## Quick start
+
+```bash
+make api        # infra + deps + migrations + API (:8000) + Arq worker, hot reload
+make api-only   # same, infra already running
+make help       # every command
+```
+
+Production (Docker / Render) runs `scripts/start.sh`: migrations, then gunicorn
+(`gunicorn.conf.py`) and the Arq worker in one container (`PROCESS_ROLE=all`,
+or `api` / `worker` to split them). Deploy with `render.yaml` as a Render Blueprint.
+
+## Local development (manual steps)
 
 ```bash
 # Start infra (Postgres host :5433, Redis host :6380, MinIO :9000)

@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -174,6 +174,16 @@ class Settings(BaseSettings):
     sentry_traces_sample_rate: float = 0.1
     otel_exporter_otlp_endpoint: str = ""
     metrics_enabled: bool = True
+
+    @field_validator("database_url")
+    @classmethod
+    def _use_asyncpg_driver(cls, v: str) -> str:
+        # Managed Postgres (Render, Heroku, ...) hands out plain postgres:// or
+        # postgresql:// URLs; the async engine needs the asyncpg driver named.
+        for prefix in ("postgres://", "postgresql://"):
+            if v.startswith(prefix):
+                return "postgresql+asyncpg://" + v[len(prefix) :]
+        return v
 
     @property
     def cors_origins(self) -> list[str]:
